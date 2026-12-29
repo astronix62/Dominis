@@ -1,7 +1,11 @@
 name: Tests macOS Windows Linux
 
 on:
+  # Push limité à main : sur une branche de PR, l'événement pull_request
+  # suffit (évite les doublons de jobs et la saturation des runners macOS).
   push:
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
 

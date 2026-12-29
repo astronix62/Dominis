@@ -113,6 +113,15 @@ class DocumentZoomTests(unittest.TestCase):
         self.assertNotIn('transform:scale', frame)
         self.assertIn('<div class="doc-preview-doc" id="doc-preview-doc">', HTML)
 
+    def test_pdf_page_slots_are_absolutely_positioned(self):
+        # Les pages PDF sont posées en absolu aux coordonnées calculées par
+        # layoutPdf(). Si la règle générique .doc-preview-doc{position:relative}
+        # s'appliquait aux slots, ils s'empileraient en flux : la page 1 serait
+        # en place, mais chaque page suivante serait décalée de la hauteur
+        # cumulée des précédentes — page 2 hors de la scène, inaccessible au
+        # défilement, avec une zone vide à sa place.
+        self.assertIn('.doc-preview-doc.pdf-page{position:absolute;background:#fff}', HTML)
+
     def test_zoom_stays_centred_on_the_same_document_point(self):
         # Le point du document placé au centre de la zone avant le zoom est
         # ramené au centre après redimensionnement : plus de dérive à gauche.
@@ -284,7 +293,7 @@ class Declaration2072STests(unittest.TestCase):
 class Lot2NavigationAndWideScreenTests(unittest.TestCase):
     def test_loyers_is_the_only_rent_tab_and_lands_on_leases(self):
         tabs = between('const tabs=[', '];')
-        self.assertIn("['properties','Biens'],['loyers','Loyers'],['entries','Trésorerie']", tabs)
+        self.assertIn("['properties','Biens'],['loyers','Locataires'],['entries','Trésorerie']", tabs)
         self.assertNotIn("['leases','Baux & locataires']", tabs)
         self.assertNotIn("['partners','Associés']", tabs)
         self.assertIn("const tabAliases={leases:'loyers',calls:'loyers',loyers:'loyers',partners:'identity'};", HTML)
