@@ -61,6 +61,22 @@ avertissement et ne crée pas de copie hebdomadaire de la nouvelle base vide.
 Les fichiers `auto-save/` restent des sauvegardes ; une restauration explicite
 copie leur contenu dans le fichier principal `data.db`.
 
+La rotation trie les copies hebdomadaires reconnues par la date intégrée au
+nom du fichier, puis par l’heure réelle de modification. Si un ancien fichier
+est verrouillé, le nettoyage des autres continue et l’erreur est signalée sans
+invalider la nouvelle sauvegarde. Les sous-dossiers, archives, liens
+symboliques et fichiers dont le nom n’est pas reconnu sont ignorés, donc
+jamais supprimés automatiquement. Pour voir ce qui serait conservé ou
+supprimé sans rien effacer, utilisez **Paramètres → Stockage →
+Aperçu du nettoyage**, ou lancez `python Dominis.py --auto-save-report`
+(avec `--db` si la base n’est pas à l’emplacement par défaut).
+
+Le dossier `sauvegardes/` est distinct : il reçoit les copies de protection
+créées avant une restauration, à la fermeture si l’option est activée, ou
+avant une mise à jour. Ces copies ne sont pas purgées automatiquement, afin
+de ne pas supprimer une protection de restauration sans décision explicite ;
+l’aperçu ci-dessus en affiche néanmoins le nombre et la taille.
+
 ## Identité visuelle et compatibilité
 
 Le logo doré est **recadré depuis l’affiche originale `Dominis/Dominis.jpg`**, sans

@@ -1,6 +1,9 @@
 """Sauvegardes hebdomadaires : copies SQLite privées, séparées de data.db."""
+import contextlib
 import datetime as dt
+import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -116,6 +119,143 @@ class WeeklyAutoSaveTests(unittest.TestCase):
                          ['2026-10-07-save.db', '2026-10-14-save.db'])
         self.assertFalse((folder / '2026-09-30-save.db').exists())
         self.assertEqual(safety.read_bytes(), b'keep')
+
+    def write_weekly_files(self, folder, *names):
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (folder / name).write_bytes(b'weekly placeholder')
+        return folder
+
+    def test_auto_save_report_is_dry_run_and_lists_ignored_entries(self):
+        folder = self.write_weekly_files(
+            self.folder / 'auto-save',
+            '2026-09-16-save.db', '2026-09-23-save.db',
+            '2026-09-30-save.db', '2026-10-07-save.db',
+        )
+        (folder / 'dominis-sauvegarde-2026-10-01.db').write_bytes(b'manual copy')
+        archive = folder / 'ancienne-archive'
+        archive.mkdir()
+        link = folder / '2026-10-08-save.db'
+        try:
+            link.symlink_to(folder / '2026-10-07-save.db')
+        except (OSError, NotImplementedError):
+            link = None
+
+        report = app.prune_auto_save_files(folder, keep=2, dry_run=True)
+        self.assertTrue(report['dry_run'])
+        self.assertEqual(report['deleted'], [])
+        self.assertEqual(report['to_delete'], ['2026-09-16-save.db', '2026-09-23-save.db'])
+        self.assertEqual(report['kept'], ['2026-09-30-save.db', '2026-10-07-save.db'])
+        ignored = {item['name']: item['reason'] for item in report['ignored']}
+        self.assertIn('dominis-sauvegarde-2026-10-01.db', ignored)
+        self.assertIn('ancienne-archive', ignored)
+        if link is not None:
+            self.assertIn('lien symbolique', ignored[link.name])
+        for name in report['to_delete']:
+            self.assertTrue((folder / name).is_file())
+
+    def test_auto_save_order_uses_embedded_date_before_mtime(self):
+        folder = self.write_weekly_files(
+            self.folder / 'auto-save', '2026-09-30-save.db', '2026-10-07-save.db')
+        os.utime(folder / '2026-09-30-save.db', (2_000_000_000, 2_000_000_000))
+        os.utime(folder / '2026-10-07-save.db', (1_000_000_000, 1_000_000_000))
+
+        self.assertEqual(
+            [path.name for path in app.auto_save_files(folder)],
+            ['2026-09-30-save.db', '2026-10-07-save.db'],
+        )
+        report = app.auto_save_report(folder, keep=1)
+        self.assertEqual(report['to_delete'], ['2026-09-30-save.db'])
+        self.assertEqual(report['kept'], ['2026-10-07-save.db'])
+
+    def test_prune_continues_after_a_locked_oldest_file(self):
+        folder = self.write_weekly_files(
+            self.folder / 'auto-save',
+            '2026-09-16-save.db', '2026-09-23-save.db',
+            '2026-09-30-save.db', '2026-10-07-save.db',
+        )
+        real_unlink = Path.unlink
+
+        def locked_oldest(path, *args, **kwargs):
+            if path.name == '2026-09-16-save.db':
+                raise PermissionError('fichier verrouillé')
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, 'unlink', locked_oldest):
+            report = app.prune_auto_save_files(folder, keep=2)
+        self.assertEqual(report['deleted'], ['2026-09-23-save.db'])
+        self.assertEqual([item['name'] for item in report['delete_errors']], ['2026-09-16-save.db'])
+        self.assertEqual(report['remaining'], [
+            '2026-09-16-save.db', '2026-09-30-save.db', '2026-10-07-save.db'])
+        self.assertTrue((folder / '2026-09-16-save.db').is_file())
+
+    def test_locked_oldest_file_does_not_invalidate_new_weekly_backup(self):
+        folder = self.write_weekly_files(
+            self.folder / 'auto-save',
+            '2026-09-23-save.db', '2026-09-30-save.db', '2026-10-07-save.db',
+        )
+        real_unlink = Path.unlink
+
+        def locked_oldest(path, *args, **kwargs):
+            if path.name == '2026-09-23-save.db':
+                raise PermissionError('fichier verrouillé')
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, 'unlink', locked_oldest):
+            saved = app.maybe_create_weekly_auto_save(dt.date(2026, 10, 14))
+        self.assertEqual(saved.name, '2026-10-14-save.db')
+        self.assertTrue(saved.is_file())
+        self.assertEqual([path.name for path in app.auto_save_files(folder)], [
+            '2026-09-23-save.db', '2026-10-07-save.db', '2026-10-14-save.db'])
+        self.assertEqual(app.AUTO_SAVE_PRUNE_REPORT['deleted'], ['2026-09-30-save.db'])
+        self.assertEqual(
+            [item['name'] for item in app.AUTO_SAVE_PRUNE_REPORT['delete_errors']],
+            ['2026-09-23-save.db'],
+        )
+        with app.connect() as primary:
+            self.assertEqual(app.settings(primary)['last_auto_save_week'], '2026-W42')
+
+    def test_backup_folders_report_keeps_safety_copies_separate(self):
+        weekly = self.write_weekly_files(
+            self.folder / 'auto-save', '2026-09-30-save.db', '2026-10-07-save.db')
+        safety = self.folder / 'sauvegardes'
+        safety.mkdir()
+        for name in (
+            'dominis-20261001-120000-000001.db',
+            'dominis-20261002-120000-000002.db',
+            'dominis-sauvegarde-2026-10-03.db',
+        ):
+            (safety / name).write_bytes(b'123456789')
+        (safety / 'note.txt').write_bytes(b'keep')
+
+        report = app.backup_folders_report()
+        self.assertEqual(report['safety']['count'], 3)
+        self.assertEqual(report['safety']['total_size'], 27)
+        self.assertIn('Aucune suppression automatique', report['safety']['retention'])
+        self.assertEqual([item['name'] for item in report['safety']['ignored']], ['note.txt'])
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            app.print_backup_report(report)
+        text = output.getvalue()
+        self.assertIn('À supprimer lors de la prochaine rotation réussie : aucune', text)
+        self.assertIn('aucune purge automatique', text)
+        self.assertTrue((weekly / '2026-09-30-save.db').is_file())
+
+    def test_missing_and_non_directory_backup_folders_are_reported_safely(self):
+        missing = self.folder / 'absent'
+        report = app.auto_save_report(missing)
+        self.assertFalse(report['exists'])
+        self.assertEqual(report['files'], [])
+        self.assertEqual(app.prune_auto_save_files(missing, dry_run=True)['deleted'], [])
+
+        not_a_folder = self.folder / 'pas-un-dossier'
+        not_a_folder.write_bytes(b'x')
+        report = app.prune_auto_save_files(not_a_folder)
+        self.assertEqual(report['deleted'], [])
+        self.assertIn('pas un dossier', report['errors'][0]['error'])
+        with self.assertRaises(ValueError):
+            app.auto_save_report(missing, keep=-1)
 
     def test_weekly_switch_is_independent_from_existing_close_backup(self):
         self.set_settings(weekly_auto_save=False, auto_backup=True)

@@ -4775,6 +4775,7 @@ EXIT_READY = threading.Event()
 NATIVE_CLOSE_LOCK = threading.Lock()
 PREVIEW = False
 AUTO_SAVE_NOTICE = None
+AUTO_SAVE_PRUNE_REPORT = None
 PRIMARY_DB_MISSING = False
 KINDS = ['properties','leases','partners','loans','calls','entries','tasks','documents']
 DEFAULTS = {'theme':'dark','collapsed':False,'order':[], 'year':dt.date.today().year, 'last_page':'dashboard','last_tab':'overview','last_backup':'','owner':'Mon espace patrimonial','auto_backup':True,'weekly_auto_save':True,'last_auto_save_week':'','table_columns':{},'table_view':{},'table_widths':{},'multitask':{'blur':True,'drag':False,'outside':False},'doc_folders':[],'doc_folders_by_sci':{}}
@@ -5346,7 +5347,7 @@ def run_application():
         try: RESTART_NOTICE = json.loads(notice)
         except ValueError: pass
     try:
-        if '--preview' not in args:
+        if '--preview' not in args and '--auto-save-report' not in args:
             try: INSTANCE_GUARD = InstanceGuard(ROOT)
             except OSError:
                 print('Dominis est déjà ouvert, ou son dossier n’est pas accessible en écriture.', flush=True)
@@ -5408,7 +5409,7 @@ def state(c):
     # Chaque SCI reçoit ses propres dossiers de classement (migration de l'ancienne
     # liste globale) : renommer ou supprimer un dossier ne touche plus les autres SCI.
     st['doc_folders_by_sci']=doc_folders_by_sci(c)
-    return {'scis':[unpack(r) for r in c.execute('SELECT * FROM scis ORDER BY rowid')], 'records':records, 'settings':st,'audit':[dict(r) for r in c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 80')], 'preview':PREVIEW,'native':WINDOW is not None,'db_size':DB.stat().st_size,'saved_at':now(),'app_version':APP_VERSION,'primary_db_missing':PRIMARY_DB_MISSING,'auto_save_notice':AUTO_SAVE_NOTICE}
+    return {'scis':[unpack(r) for r in c.execute('SELECT * FROM scis ORDER BY rowid')], 'records':records, 'settings':st,'audit':[dict(r) for r in c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 80')], 'preview':PREVIEW,'native':WINDOW is not None,'db_size':DB.stat().st_size,'saved_at':now(),'app_version':APP_VERSION,'primary_db_missing':PRIMARY_DB_MISSING,'auto_save_notice':AUTO_SAVE_NOTICE,'backup_report':backup_folders_report()}
 
 def round_half_up(value, digits=2):
     """Arrondi commercial : 1,005 → 1,01 et −1,005 → −1,01 (comme Excel).
@@ -5639,6 +5640,8 @@ def make_safety_backup():
 
 
 AUTO_SAVE_FILENAME = re.compile(r'^(\d{4}-\d{2}-\d{2})-save\.db$')
+SAFETY_BACKUP_FILENAME = re.compile(r'^dominis-(\d{8})-(\d{6})-(\d{6})\.db$')
+MANUAL_BACKUP_FILENAME = re.compile(r'^dominis-sauvegarde-(\d{4}-\d{2}-\d{2})\.db$')
 
 
 def auto_save_week(day):
@@ -5646,35 +5649,225 @@ def auto_save_week(day):
     return f'{iso.year:04d}-W{iso.week:02d}'
 
 
-def auto_save_files(folder=None):
-    """Retourne uniquement les copies Dominis datées, dans l'ordre ancien → récent."""
-    folder = Path(folder) if folder is not None else DB.parent / 'auto-save'
+def _validated_backup_keep(keep):
+    try:
+        keep = int(keep)
+    except (TypeError, ValueError):
+        raise ValueError('Nombre de sauvegardes à conserver invalide.')
+    if keep < 0:
+        raise ValueError('Nombre de sauvegardes à conserver invalide.')
+    return keep
+
+
+def _scan_backup_folder(folder, kind):
+    """Trie les copies reconnues par date intégrée, puis par mtime réel.
+
+    Les autres éléments du dossier sont seulement signalés comme ignorés :
+    ils ne sont jamais supprimés automatiquement, même s'ils encrassent le
+    dossier (anciens noms, archives, sous-dossiers, liens symboliques).
+    """
+    folder = Path(folder)
+    entries, ignored, errors = [], [], []
+    if not folder.exists():
+        return folder, entries, ignored, errors
     if not folder.is_dir():
-        return []
-    found = []
-    for path in folder.iterdir():
-        match = AUTO_SAVE_FILENAME.fullmatch(path.name)
-        if not match or path.is_symlink() or not path.is_file():
+        return folder, entries, ignored, [{'name': folder.name, 'error': 'Le chemin n’est pas un dossier.'}]
+    try:
+        children = list(folder.iterdir())
+    except OSError as exc:
+        return folder, entries, ignored, [{'name': folder.name, 'error': str(exc)}]
+    for path in sorted(children, key=lambda item: item.name):
+        if path.is_symlink():
+            ignored.append({'name': path.name, 'reason': 'lien symbolique (non supprimé)'})
+            continue
+        if not path.is_file():
+            ignored.append({'name': path.name, 'reason': 'dossier ou élément non-fichier (non supprimé)'})
+            continue
+        sort_key = None
+        date_label = None
+        if kind == 'weekly':
+            match = AUTO_SAVE_FILENAME.fullmatch(path.name)
+            if match:
+                try:
+                    saved_on = dt.date.fromisoformat(match.group(1))
+                    sort_key = dt.datetime.combine(saved_on, dt.time.min)
+                    date_label = saved_on.isoformat()
+                except ValueError:
+                    sort_key = None
+        elif kind == 'safety':
+            match = SAFETY_BACKUP_FILENAME.fullmatch(path.name)
+            if match:
+                try:
+                    saved_at = dt.datetime.strptime(''.join(match.groups()), '%Y%m%d%H%M%S%f')
+                    sort_key = saved_at
+                    date_label = saved_at.isoformat(timespec='seconds')
+                except ValueError:
+                    sort_key = None
+            else:
+                match = MANUAL_BACKUP_FILENAME.fullmatch(path.name)
+                if match:
+                    try:
+                        saved_on = dt.date.fromisoformat(match.group(1))
+                        sort_key = dt.datetime.combine(saved_on, dt.time.min)
+                        date_label = saved_on.isoformat()
+                    except ValueError:
+                        sort_key = None
+        if sort_key is None:
+            ignored.append({'name': path.name, 'reason': 'nom non reconnu (non supprimé)'})
             continue
         try:
-            saved_on = dt.date.fromisoformat(match.group(1))
-        except ValueError:
+            info = path.stat()
+        except OSError as exc:
+            errors.append({'name': path.name, 'error': str(exc)})
             continue
-        found.append((saved_on, path))
-    return [path for _, path in sorted(found, key=lambda item: (item[0], item[1].name))]
+        entries.append({
+            'name': path.name,
+            'path': path,
+            'date': date_label,
+            'sort_key': sort_key,
+            'mtime_ns': info.st_mtime_ns,
+            'mtime': dt.datetime.fromtimestamp(info.st_mtime).isoformat(timespec='seconds'),
+            'size': info.st_size,
+        })
+    entries.sort(key=lambda entry: (entry['sort_key'], entry['mtime_ns'], entry['name']))
+    return folder, entries, ignored, errors
+
+
+def _public_backup_entry(entry):
+    return {'name': entry['name'], 'date': entry['date'], 'mtime': entry['mtime'], 'size': entry['size']}
+
+
+def auto_save_files(folder=None):
+    """Retourne uniquement les copies hebdomadaires reconnues, ancien → récent."""
+    actual_folder = Path(folder) if folder is not None else DB.parent / 'auto-save'
+    _, entries, _, _ = _scan_backup_folder(actual_folder, 'weekly')
+    return [entry['path'] for entry in entries]
+
+
+def auto_save_report(folder=None, keep=2):
+    """Rapport sans suppression : copies à conserver, à supprimer et ignorées."""
+    keep = _validated_backup_keep(keep)
+    actual_folder = Path(folder) if folder is not None else DB.parent / 'auto-save'
+    folder, entries, ignored, errors = _scan_backup_folder(actual_folder, 'weekly')
+    to_delete = entries[:-keep] if keep else list(entries)
+    kept = entries[len(to_delete):]
+    return {
+        'folder': str(folder),
+        'folder_name': folder.name,
+        'exists': folder.is_dir(),
+        'keep': keep,
+        'files': [_public_backup_entry(entry) for entry in entries],
+        'kept': [entry['name'] for entry in kept],
+        'to_delete': [entry['name'] for entry in to_delete],
+        'ignored': ignored,
+        'errors': errors,
+    }
+
+
+def prune_auto_save_files(folder=None, keep=2, dry_run=False):
+    """Ne conserve que les copies hebdomadaires reconnues les plus récentes.
+
+    Un fichier verrouillé ou illisible n'arrête pas le nettoyage des autres :
+    l'erreur est consignée dans le rapport et la sauvegarde déjà réussie
+    n'est pas invalidée. En mode dry_run, rien n'est supprimé.
+    """
+    keep = _validated_backup_keep(keep)
+    actual_folder = Path(folder) if folder is not None else DB.parent / 'auto-save'
+    folder, entries, ignored, errors = _scan_backup_folder(actual_folder, 'weekly')
+    to_delete = entries[:-keep] if keep else list(entries)
+    kept = entries[len(to_delete):]
+    report = {
+        'folder': str(folder),
+        'folder_name': folder.name,
+        'exists': folder.is_dir(),
+        'keep': keep,
+        'files': [_public_backup_entry(entry) for entry in entries],
+        'kept': [entry['name'] for entry in kept],
+        'to_delete': [entry['name'] for entry in to_delete],
+        'ignored': ignored,
+        'errors': errors,
+        'dry_run': bool(dry_run),
+        'deleted': [],
+        'delete_errors': [],
+        'remaining': [entry['name'] for entry in entries],
+    }
+    if dry_run:
+        return report
+    for entry in to_delete:
+        try:
+            entry['path'].unlink()
+        except OSError as exc:
+            report['delete_errors'].append({'name': entry['name'], 'error': str(exc)})
+        else:
+            report['deleted'].append(entry['name'])
+    _, remaining, _, remaining_errors = _scan_backup_folder(folder, 'weekly')
+    report['remaining'] = [entry['name'] for entry in remaining]
+    report['errors'] = errors + remaining_errors
+    return report
+
+
+def safety_backup_files(folder=None):
+    """Copies de sécurité reconnues dans sauvegardes/ (aucune purge auto)."""
+    actual_folder = Path(folder) if folder is not None else DB.parent / 'sauvegardes'
+    _, entries, _, _ = _scan_backup_folder(actual_folder, 'safety')
+    return [entry['path'] for entry in entries]
+
+
+def safety_backup_report(folder=None):
+    actual_folder = Path(folder) if folder is not None else DB.parent / 'sauvegardes'
+    folder, entries, ignored, errors = _scan_backup_folder(actual_folder, 'safety')
+    return {
+        'folder': str(folder),
+        'folder_name': folder.name,
+        'exists': folder.is_dir(),
+        'files': [_public_backup_entry(entry) for entry in entries],
+        'count': len(entries),
+        'total_size': sum(entry['size'] for entry in entries),
+        'ignored': ignored,
+        'errors': errors,
+        'retention': 'Aucune suppression automatique : ces copies protègent les restaurations, fermetures et mises à jour.',
+    }
+
+
+def backup_folders_report(weekly_folder=None, safety_folder=None):
+    return {
+        'weekly': auto_save_report(weekly_folder, keep=2),
+        'safety': safety_backup_report(safety_folder),
+    }
+
+
+def print_backup_report(report=None):
+    report = report or backup_folders_report()
+    weekly = report['weekly']
+    safety = report['safety']
+    lines = [f"Sauvegardes hebdomadaires : {weekly['folder']}"]
+    if not weekly['exists']:
+        lines.append('  Dossier absent : aucune copie hebdomadaire reconnue.')
+    else:
+        lines.append(f"  {len(weekly['files'])} copie(s) reconnue(s), conservation demandée : {weekly['keep']}")
+        lines.append('  À conserver : ' + (', '.join(weekly['kept']) or 'aucune'))
+        lines.append('  À supprimer lors de la prochaine rotation réussie : ' + (', '.join(weekly['to_delete']) or 'aucune'))
+        if weekly['ignored']:
+            lines.append('  Ignorés (jamais supprimés automatiquement) : ' + '; '.join(
+                f"{item['name']} ({item['reason']})" for item in weekly['ignored']))
+        if weekly['errors']:
+            lines.append('  Erreurs de lecture : ' + '; '.join(
+                f"{item['name']} : {item['error']}" for item in weekly['errors']))
+    lines.append(f"Sauvegardes de sécurité : {safety['folder']}")
+    lines.append(f"  {safety['count']} copie(s) reconnue(s), {safety['total_size']} octet(s), aucune purge automatique")
+    if safety['files']:
+        lines.append('  Fichiers : ' + ', '.join(item['name'] for item in safety['files']))
+    if safety['ignored']:
+        lines.append('  Ignorés : ' + '; '.join(f"{item['name']} ({item['reason']})" for item in safety['ignored']))
+    if safety['errors']:
+        lines.append('  Erreurs de lecture : ' + '; '.join(
+            f"{item['name']} : {item['error']}" for item in safety['errors']))
+    print('\n'.join(lines), flush=True)
 
 
 def primary_db_has_recovery_copies():
     """Signale une base principale manquante sans jamais sélectionner une copie comme DB."""
     return not DB.is_file() and bool(auto_save_files(DB.parent / 'auto-save'))
-
-
-def prune_auto_save_files(folder=None, keep=2):
-    """Après une sauvegarde réussie, ne conserver que les deux copies les plus récentes."""
-    files = auto_save_files(folder)
-    for path in files[:-keep] if keep else files:
-        path.unlink()
-    return auto_save_files(folder)
 
 
 def write_database_snapshot(source, destination):
@@ -5717,17 +5910,29 @@ def write_database_snapshot(source, destination):
 
 def maybe_create_weekly_auto_save(today=None):
     """Crée au plus une copie par semaine ISO, sans jamais ouvrir la copie comme base."""
+    global AUTO_SAVE_PRUNE_REPORT
+    AUTO_SAVE_PRUNE_REPORT = None
     if PREVIEW:
         return None
     today = today or dt.date.today()
     week = auto_save_week(today)
     folder = DB.parent / 'auto-save'
     filename = today.isoformat() + '-save.db'
+
+    def prune_now():
+        global AUTO_SAVE_PRUNE_REPORT
+        AUTO_SAVE_PRUNE_REPORT = prune_auto_save_files(folder, keep=2)
+        problems = AUTO_SAVE_PRUNE_REPORT.get('errors', []) + AUTO_SAVE_PRUNE_REPORT.get('delete_errors', [])
+        if problems:
+            print('Nettoyage des sauvegardes hebdomadaires partiel : ' + '; '.join(
+                f"{item.get('name', '?')} : {item.get('error', 'erreur inconnue')}" for item in problems), flush=True)
+        return AUTO_SAVE_PRUNE_REPORT
+
     with LOCK:
         with connect() as c:
             st = settings(c)
             if not st.get('weekly_auto_save', True):
-                prune_auto_save_files(folder, keep=2)
+                prune_now()
                 return None
             folder.mkdir(parents=True, exist_ok=True)
             # La recherche dans le dossier couvre aussi une restauration d'une copie
@@ -5740,7 +5945,7 @@ def maybe_create_weekly_auto_save(today=None):
                 if st.get('last_auto_save_week') != week:
                     st['last_auto_save_week'] = week
                     c.execute("UPDATE meta SET value=? WHERE key='settings'", (json.dumps(st),))
-                prune_auto_save_files(folder, keep=2)
+                prune_now()
                 return None
             if c.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                 raise ValueError('L’intégrité de data.db doit être rétablie avant la sauvegarde hebdomadaire.')
@@ -5750,7 +5955,7 @@ def maybe_create_weekly_auto_save(today=None):
             c.execute("UPDATE meta SET value=? WHERE key='settings'", (json.dumps(st),))
             c.commit()
         # La copie est validée et le marqueur enregistré : on peut maintenant supprimer l’ancienne.
-        prune_auto_save_files(folder, keep=2)
+        prune_now()
         return destination
 
 def export_bundle(c,p):
@@ -9673,6 +9878,8 @@ class Handler(BaseHTTPRequestHandler):
                         st=settings(c); st['last_backup']=now(); c.execute("UPDATE meta SET value=? WHERE key='settings'",(json.dumps(st),)); audit(c,'Sauvegarde','Export complet SQLite, documents et réglages inclus.')
                     with connect() as c: raw=backup_bytes(c)
                     return self.reply(raw,mime='application/octet-stream',filename='dominis-sauvegarde-'+dt.date.today().isoformat()+'.db')
+                if path=='/api/backup-report':
+                    return self.reply(backup_folders_report())
                 with connect() as c:
                     if path=='/api/document-pages':
                         # Import à la suite, suppression et réordonnancement : le
@@ -9950,6 +10157,7 @@ tfoot td{border-top:1px solid var(--line);border-bottom:0;background:var(--panel
 .decl-copy{font-size:10px;padding:3px 7px;border-radius:5px;border-color:var(--line);background:transparent;color:var(--muted);gap:4px;white-space:nowrap}
 .decl-copy svg{width:11px;height:11px}
 .decl-copy:hover{color:var(--gold);border-color:var(--gold)}
+input,textarea,select,[contenteditable="true"]{-webkit-user-select:text;user-select:text}
 .decl-amount{display:block;font-variant-numeric:tabular-nums;font-weight:600;margin-top:1px}
 .decl-copy-cell{width:1%;white-space:nowrap;text-align:right;padding-left:6px}
 .decl-line-num{width:52px;white-space:nowrap;color:var(--muted)}
@@ -10469,6 +10677,84 @@ function cashAt(id,year){
         ref
     };
 }
+function addMonthsToDay(day,months){
+    let p=String(day||'').slice(0,10).split('-').map(Number);
+    if(p.length!==3||p.some(v=>!Number.isFinite(v)))return '';
+    let target=new Date(Date.UTC(p[0],p[1]-1+Number(months||0),1));
+    let lastDay=new Date(Date.UTC(target.getUTCFullYear(),target.getUTCMonth()+1,0)).getUTCDate();
+    let y=target.getUTCFullYear(),m=String(target.getUTCMonth()+1).padStart(2,'0'),d=String(Math.min(p[2],lastDay)).padStart(2,'0');
+    return `${String(y).padStart(4,'0')}-${m}-${d}`;
+}
+function leaseCoversDate(l,day){
+    let ref=String(day||today()).slice(0,10),start=String((l&&l.start)||'').slice(0,10),end=String((l&&l.end)||'').slice(0,10);
+    if(!ref||!l||l.status==='Terminé'||l.status==='Ancien locataire')return false;
+    if(start&&ref<start)return false;
+    if(end&&ref>end)return false;
+    return Boolean(start||end||l.status==='Actif');
+}
+function propertyLotCount(p){let n=Math.floor(toNum(p&&p.locaux));return n>0?n:1;}
+function propertyOccupiedLots(p,propertyLeases,day){
+    let lots=propertyLotCount(p),leases=Array.isArray(propertyLeases)?propertyLeases:[];
+    if(leases.length)return Math.min(leases.filter(l=>leaseCoversDate(l,day)).length,lots);
+    // Compatibilité : un ancien bien peut n’avoir aucun bail saisi. Son statut
+    // déclaré sert alors de repli, sans jamais masquer un bail expiré/à venir.
+    return p&&p.status==='Loué'?lots:0;
+}
+function occupancyStats(id,day){
+    let ref=String(day||today()).slice(0,10);
+    let props=rows('properties',id),leasesByProperty=new Map();
+    rows('leases',id).forEach(l=>{
+        if(!l.property_id)return;
+        if(!leasesByProperty.has(l.property_id))leasesByProperty.set(l.property_id,[]);
+        leasesByProperty.get(l.property_id).push(l);
+    });
+    let totalLots=0,occupiedLots=0,occupiedProperties=0,declaredFallbackProperties=0,overbookedProperties=0;
+    props.forEach(p=>{
+        let lots=propertyLotCount(p);totalLots+=lots;
+        let propertyLeases=leasesByProperty.get(p.id)||[];
+        let activeLeases=propertyLeases.filter(l=>leaseCoversDate(l,ref));
+        if(activeLeases.length>lots)overbookedProperties++;
+        if(!propertyLeases.length&&p.status==='Loué')declaredFallbackProperties++;
+        let occupied=propertyOccupiedLots(p,propertyLeases,ref);
+        occupiedLots+=occupied;
+        if(occupied>0)occupiedProperties++;
+    });
+    return {
+        properties:props.length,
+        totalLots,
+        occupiedLots,
+        vacantLots:Math.max(0,totalLots-occupiedLots),
+        occupied:occupiedProperties,
+        occupiedProperties,
+        declaredFallbackProperties,
+        overbookedProperties,
+        rate:totalLots?r2(occupiedLots/totalLots*100):null
+    };
+}
+function leaseDurationLabel(l){
+    let start=String((l&&l.start)||'').slice(0,10),end=String((l&&l.end)||'').slice(0,10);
+    if(!start||!end)return 'Durée non renseignée';
+    if(end<start)return 'Dates incohérentes';
+    let sp=start.split('-').map(Number),ep=end.split('-').map(Number);
+    let months=(ep[0]-sp[0])*12+(ep[1]-sp[1]);if(ep[2]<sp[2])months--;
+    let anchor=addMonthsToDay(start,months);
+    let extraDays=Math.max(0,Math.round((Date.UTC(ep[0],ep[1]-1,ep[2])-Date.UTC(...anchor.split('-').map(Number).map((v,i)=>i===1?v-1:v)))/86400000));
+    let years=Math.floor(months/12);months%=12;
+    let parts=[];
+    if(years)parts.push(`${years} an${years>1?'s':''}`);
+    if(months)parts.push(`${months} mois`);
+    if(extraDays)parts.push(`${extraDays} jour${extraDays>1?'s':''}`);
+    return parts.length?parts.join(' '):'moins d’un jour';
+}
+function leaseExpiryAlert(l,ref){
+    let day=String(ref||today()).slice(0,10),end=String((l&&l.end)||'').slice(0,10),start=String((l&&l.start)||'').slice(0,10);
+    if(!end||!l||l.status==='Terminé'||l.status==='Ancien locataire')return null;
+    if(start&&day<start)return null;
+    if(end<day)return {level:'expired',date:end,reminder3:addMonthsToDay(end,-3),reminder2:addMonthsToDay(end,-2),label:'Bail expiré le '+humanDate(end)};
+    if(end<=addMonthsToDay(day,2))return {level:'2m',date:end,reminder3:addMonthsToDay(end,-3),reminder2:addMonthsToDay(end,-2),label:'Fin de bail à moins de 2 mois · '+humanDate(end)};
+    if(end<=addMonthsToDay(day,3))return {level:'3m',date:end,reminder3:addMonthsToDay(end,-3),reminder2:addMonthsToDay(end,-2),label:'Fin de bail à moins de 3 mois · '+humanDate(end)};
+    return null;
+}
 function metrics(id,year){
     let ref=cashRef(year);
     let pick=r=>year===undefined?yr(r):(String(entryDate(r)).slice(0,4)===String(year));
@@ -10476,6 +10762,7 @@ function metrics(id,year){
     let income=r2(e.filter(r=>r.direction==='Recette').reduce((a,r)=>a+Math.abs(entrySigned(r)),0));
     let expense=r2(e.filter(r=>r.direction==='Dépense').reduce((a,r)=>a+Math.abs(entrySigned(r)),0));
     let infos=sc.map(s=>sciCashInfo(s,es,ref.date));
+    let occupancy=occupancyStats(id);
     return {
         value:r2(p.reduce((a,r)=>a+toNum(r.value),0)),
         income,expense,net:r2(income-expense),
@@ -10486,7 +10773,13 @@ function metrics(id,year){
         cashRef:ref,
         cashNotYet:infos.length>0&&infos.every(i=>i.notYet),
         debt:r2(rows('loans',id).reduce((a,r)=>a+toNum(r.balance),0)),
-        occupied:p.filter(r=>r.status==='Loué').length,
+        occupied:occupancy.occupied,
+        occupiedLots:occupancy.occupiedLots,
+        totalLots:occupancy.totalLots,
+        vacantLots:occupancy.vacantLots,
+        occupancyRate:occupancy.rate,
+        occupancyDeclaredFallbackProperties:occupancy.declaredFallbackProperties,
+        occupancyOverbookedProperties:occupancy.overbookedProperties,
         properties:p.length,
         overdue:r2(rows('calls',id).filter(r=>r.due<today()).reduce((a,r)=>a+due(r),0))
     };
@@ -11100,7 +11393,7 @@ let m=metrics(id);return `<div class="kpis">${[
 ['Patrimoine immobilier',money(m.value),'building',`${m.properties} biens · ${id?'Valeurs renseignées':S.scis.length+' sociétés'}`,'Valeur estimée',false],
 ['Recettes de l’exercice',money(m.income),'trend',`${yearLabel()} · toutes dates`,'Recettes enregistrées',false],
 ['Trésorerie disponible',money(m.cash),'wallet',`Solde ${m.cashRef.short}`,'Solde calculé',m.cash<0],
-['Taux d’occupation',m.properties?num(m.occupied/m.properties*100)+' %':'—','home',`${m.occupied} biens loués sur ${m.properties} · Statuts saisis`,'Occupation actuelle',false]
+['Taux d’occupation',m.occupancyRate===null?'—':num(m.occupancyRate)+' %','home',`${m.occupiedLots} lot(s) occupé(s) sur ${m.totalLots} · ${m.occupied} bien(s) occupé(s) sur ${m.properties}${m.occupancyDeclaredFallbackProperties?` · dont ${m.occupancyDeclaredFallbackProperties} sans bail : statut déclaré`:''}`,'Occupation actuelle',false]
 ].map(([l,v,i,n,h,neg])=>`<div class="kpi"><div class="kpi-top">${l}${icon(i)}</div><div class="kpi-value ${neg?'red':''}">${v}</div><div class="kpi-bottom"><span class="${neg?'red':i==='home'?'green':'gold'}">${h}</span></div><div class="sub" style="font-size:9px;margin-top:4px">${n}</div></div>`).join('')}</div>`;}
 function chart(id){let e=rows('entries',id).filter(yr),a=Array.from({length:12},(_,m)=>['Recette','Dépense'].map(d=>r2(e.filter(r=>Number(entryDate(r).slice(5,7))===m+1&&r.direction===d).reduce((s,r)=>s+Math.abs(entrySigned(r)),0)))),max=Math.max(100,...a.flat())*1.15;let months=['Jan','Fév','Mar','Avr','Mai','Juin','Juil','Août','Sep','Oct','Nov','Déc'];let w=660,h=205,left=46,right=15,top=9,bottom=27,pw=w-left-right,ph=h-top-bottom,step=pw/12;
 let svg=`<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Recettes et dépenses mensuelles · ${yearLabel()}"><defs><linearGradient id="barGold" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#cbb582"/><stop offset="1" stop-color="#988254"/></linearGradient></defs>`;
@@ -11113,7 +11406,7 @@ function tasksPreview(id){let list=rows('tasks',id).filter(r=>r.status!=='Termin
 function entriesPreview(id){let list=rows('entries',id).filter(yr).sort((a,b)=>b.date.localeCompare(a.date)).slice(0,4);let tkey=tableKey('entries_preview'),v=tableView(tkey);let cols=getTableColumns(tkey).filter(c=>c.visible);let gear=`<th class="align-right col-settings-th"><button type="button" class="ghost icon-only table-gear-btn" data-table-config="${tkey}" title="Réglages du tableau" aria-label="Réglages du tableau">${icon('settings')}</button></th>`;return `<div class="panel"><div class="panel-head" style="padding-bottom:17px"><h2>Dernières opérations</h2><button class="text-link" data-nav="${id||'treasury'}" ${id?'data-tab="entries"':''}>Tout voir ↗</button></div><div class="table-wrap ${tableWrapClass(v)}"><table data-sort-key="${esc(tkey)}"><thead><tr>${cols.map(c=>`<th ${c.id==='amount'?'class="align-right"':''}>${esc(c.label)}</th>`).join('')}${gear}</tr></thead><tbody>${list.map(r=>{let cells={label:`<strong>${esc(r.label)}</strong><span class="cell-sub">${esc(sciname(r.sci))}</span>`,date:`<span class="muted">${date(r.date)}</span>`,amount:`<span class="${r.direction==='Recette'?'green':'red'}">${r.direction==='Recette'?'+':'−'} ${money(r.amount,2)}</span>`};return `<tr data-movement-open="${esc(r.id)}" tabindex="0" title="Voir le mouvement">${cols.map(c=>`<td ${c.id==='amount'?'class="align-right"':''}>${cells[c.id]}</td>`).join('')}<td class="align-right"><div class="actions"><button data-edit="${r.id}" title="Modifier" aria-label="Modifier ${esc(label(r))}">${icon('edit')}</button></div></td></tr>`;}).join('')}</tbody></table>${!list.length?empty('Aucune opération','Enregistrez votre premier mouvement.') :''}</div></div>`;}
 function dashboard(id){let m=metrics(id);return `${S.settings.demo&&!id?`<div class="demo-notice"><span>ESPACE DE DÉMONSTRATION <span style="opacity:.6;margin:0 9px">/</span> Données fictives pour explorer Dominis en toute liberté.</span><button data-nav="settings">Gérer les données</button></div>`:''}${kpis(id)}<div class="charts-grid">${chart(id)}${donut(id)}</div>${!id?sciCards():`<div class="notice row between"><div>${m.overdue?`<span class="gold">${money(m.overdue,2)} de loyers échus restent à encaisser.</span>`:'Aucun solde de loyer échu à ce jour.'} <span style="margin-left:10px">Dette renseignée : ${money(m.debt)}.</span></div><button class="text-link" data-tab="calls">Consulter les loyers →</button></div>`}<div class="lower-grid">${entriesPreview(id)}${tasksPreview(id)}</div>${attention(id)}`;}
 
-function attention(id){let alerts=[],limit=new Date();limit.setDate(limit.getDate()+60);let until=limit.toISOString().slice(0,10);S.scis.filter(s=>!id||s.id===id).forEach(s=>{let m=metrics(s.id);if(m.overdue)alerts.push({sci:s.id,tab:'calls',title:money(m.overdue,2)+' de loyers échus à encaisser',detail:s.name+' · Consulter les appels et les paiements',icon:'wallet'});if(s.regime==='IR'&&rows('leases',s.id).some(l=>l.type==='Habitation meublée'&&l.status==='Actif'))alerts.push({sci:s.id,tab:'identity',title:'Location meublée : régime fiscal à examiner',detail:s.name+' · Vérifier les conséquences avec votre conseil fiscal',icon:'info'});});rows('properties',id).forEach(r=>{if(['F','G'].includes(r.dpe)||r.dpe_date&&r.dpe_date<today())alerts.push({sci:r.sci,tab:'properties',title:'Diagnostic à vérifier · '+r.name,detail:'DPE '+(r.dpe||'non renseigné')+' · Vérifier validité, décence et éventuels travaux',icon:'home'});});rows('leases',id).filter(r=>r.status==='Actif'&&r.end&&r.end<=until).forEach(r=>alerts.push({sci:r.sci,tab:'leases',title:'Fin de bail à examiner · '+r.tenant,detail:date(r.end)+' · Anticiper la suite selon les règles du bail',icon:'calendar'}));rows('tasks',id).filter(r=>r.status!=='Terminé'&&r.due<today()).forEach(r=>alerts.push({sci:r.sci,tab:'tasks',title:'Échéance dépassée · '+r.name,detail:sciname(r.sci)+' · Prévue le '+date(r.due),icon:'clock'}));if(!alerts.length)return '';return `<div class="panel" style="margin-top:23px"><div class="panel-head" style="padding-bottom:14px"><h2>Points d’attention <small class="gold" style="margin-left:8px">${alerts.length}</small></h2><span class="sub">À partir des données renseignées</span></div>${alerts.slice(0,6).map(a=>`<div class="task-line"><span class="gold">${icon(a.icon)}</span><div><h3>${esc(a.title)}</h3><p>${esc(a.detail)}</p></div><button class="ghost icon-only task-right" data-nav="${a.sci}" data-tab="${a.tab}" title="Examiner">${icon('arrow')}</button></div>`).join('')}${alerts.length>6?'<div class="panel-body sub">Les six premiers points sont affichés. Consultez aussi les échéances de chaque SCI.</div>':''}</div>`;}
+function attention(id){let alerts=[];S.scis.filter(s=>!id||s.id===id).forEach(s=>{let m=metrics(s.id);if(m.overdue)alerts.push({sci:s.id,tab:'calls',title:money(m.overdue,2)+' de loyers échus à encaisser',detail:s.name+' · Consulter les appels et les paiements',icon:'wallet'});if(s.regime==='IR'&&rows('leases',s.id).some(l=>l.type==='Habitation meublée'&&l.status==='Actif'))alerts.push({sci:s.id,tab:'identity',title:'Location meublée : régime fiscal à examiner',detail:s.name+' · Vérifier les conséquences avec votre conseil fiscal',icon:'info'});});rows('properties',id).forEach(r=>{if(['F','G'].includes(r.dpe)||r.dpe_date&&r.dpe_date<today())alerts.push({sci:r.sci,tab:'properties',title:'Diagnostic à vérifier · '+r.name,detail:'DPE '+(r.dpe||'non renseigné')+' · Vérifier validité, décence et éventuels travaux',icon:'home'});});rows('leases',id).forEach(r=>{if(r.status!=='Actif')return;let a=leaseExpiryAlert(r);if(!a)return;alerts.push({sci:r.sci,tab:'leases',title:a.level==='expired'?'Bail expiré · '+r.tenant:a.level==='2m'?'Fin de bail à moins de 2 mois · '+r.tenant:'Fin de bail à moins de 3 mois · '+r.tenant,detail:date(r.end)+' · '+leaseDurationLabel(r)+' · Anticiper la suite selon les règles du bail',icon:'calendar'});});rows('tasks',id).filter(r=>r.status!=='Terminé'&&r.due<today()).forEach(r=>alerts.push({sci:r.sci,tab:'tasks',title:'Échéance dépassée · '+r.name,detail:sciname(r.sci)+' · Prévue le '+date(r.due),icon:'clock'}));if(!alerts.length)return '';return `<div class="panel" style="margin-top:23px"><div class="panel-head" style="padding-bottom:14px"><h2>Points d’attention <small class="gold" style="margin-left:8px">${alerts.length}</small></h2><span class="sub">À partir des données renseignées</span></div>${alerts.slice(0,6).map(a=>`<div class="task-line"><span class="gold">${icon(a.icon)}</span><div><h3>${esc(a.title)}</h3><p>${esc(a.detail)}</p></div><button class="ghost icon-only task-right" data-nav="${a.sci}" data-tab="${a.tab}" title="Examiner">${icon('arrow')}</button></div>`).join('')}${alerts.length>6?'<div class="panel-body sub">Les six premiers points sont affichés. Consultez aussi les échéances de chaque SCI.</div>':''}</div>`;}
 function synthesisYears(s){
     let set=new Set(rows('entries',s.id).map(e=>String(entryDate(e)).slice(0,4)).filter(y=>/^\d{4}$/.test(y)));
     set.add(String(new Date().getFullYear()));
@@ -11169,8 +11462,8 @@ function annualReportAnalysis(s,year,m,ctx){
         else push(watch,`Le service de la dette n’est couvert que ${num(dscr)} fois par les loyers nets de charges (DSCR ${num(dscr)}), sous le seuil de sécurité de 1,5.`);
     }
     if(m.overdue>0)push(watch,`${money(m.overdue,2)} de loyers échus restent à encaisser à la date d’édition.`);
-    if(ctx.vacant>0)push(watch,`${ctx.vacant} bien${ctx.vacant>1?'s':''} sur ${m.properties} n’est pas loué${ctx.vacant>1?'s':''} : taux d’occupation de ${num(ctx.occupancy)} %.`);
-    else if(m.properties>0)push(strengths,`Tous les biens (${m.properties}) sont déclarés loués, soit une occupation de 100 %.`);
+    if(ctx.totalLots>0&&ctx.occupancy!==null&&ctx.vacant>0)push(watch,`${ctx.vacant} lot(s) sur ${ctx.totalLots} ne sont pas comptés occupés au 31/12/${year} : taux d’occupation de ${num(ctx.occupancy)} %.`);
+    else if(ctx.totalLots>0&&ctx.occupancy===100)push(strengths,`Tous les lots (${ctx.totalLots}) sont comptés occupés au 31/12/${year}, soit une occupation de 100 %.`);
     if(m.value>0&&m.debt>0){
         let ltv=r2(m.debt/m.value*100);
         if(ltv>60)push(watch,`L’endettement représente ${num(ltv)} % de la valeur estimée du patrimoine : marge de désendettement limitée.`);
@@ -11215,8 +11508,9 @@ function annualReportModel(s,year,style){
     const totalCalled=[...leaseAmounts.values()].reduce((a,v)=>a+v,0);
     const topLease=totalCalled>0?Math.max(...leaseAmounts.values()):0;
     const previousIncome=r2(rows('entries',s.id).filter(e=>String(entryDate(e)).slice(0,4)===String(Number(year)-1)&&e.direction==='Recette').reduce((a,e)=>a+Math.abs(entrySigned(e)),0));
-    const occupancy=props.length?r2(props.filter(p=>p.status==='Loué').length/props.length*100):0;
-    const ctx={months:activeMonths,annualDebt,loanService,operatingExpense,topCategory,vacant:props.length-props.filter(p=>p.status==='Loué').length,occupancy,leaseCount:leaseAmounts.size,topLeaseShare:totalCalled>0?r2(topLease/totalCalled*100):0,previousIncome,cca:r2(partners.reduce((a,r)=>a+toNum(r.cca),0)),categories:cats};
+    const occupancyInfo=occupancyStats(s.id,`${year}-12-31`);
+    const occupancy=occupancyInfo.rate;
+    const ctx={months:activeMonths,annualDebt,loanService,operatingExpense,topCategory,vacant:occupancyInfo.vacantLots,totalLots:occupancyInfo.totalLots,occupancy,leaseCount:leaseAmounts.size,topLeaseShare:totalCalled>0?r2(topLease/totalCalled*100):0,previousIncome,cca:r2(partners.reduce((a,r)=>a+toNum(r.cca),0)),categories:cats};
     const analysis=annualReportAnalysis(s,year,m,ctx);
     const sections=[];
     const monthsLabels=['Jan','Fév','Mar','Avr','Mai','Juin','Juil','Août','Sep','Oct','Nov','Déc'];
@@ -11235,7 +11529,7 @@ function annualReportModel(s,year,style){
             ['Flux net (non fiscal)',money(m.net,2)],
             ['Solde calculé · '+m.cashRef.short,money(m.cash,2)],
             ['Loyers échus restant à encaisser',money(m.overdue,2)],
-            ['Taux d’occupation déclaré',num(occupancy)+' %']
+            ['Taux d’occupation (lots au 31/12/'+year+')',occupancy===null?'—':num(occupancy)+' %']
         ],weights:[3,1],aligns:['left','right']},note:'Le solde part du solde d’ouverture de chaque société, ou de l’ensemble des mouvements lorsqu’aucun solde d’ouverture n’est renseigné.'});
         sections.push({title:'2. Ventilation des flux',table:{headers:['Catégorie','Recettes','Dépenses','Solde'],rows:cats.map(c=>[c.name,money(c.income,2),money(c.expense,2),money(c.income-c.expense,2)]).concat([['Total',money(m.income,2),money(m.expense,2),money(m.net,2)]]),weights:[2.2,1.2,1.2,1.2],aligns:['left','right','right','right']},note:'Ventilation par catégorie telle que saisie. Les apports, dépôts de garantie et capitaux d’emprunt ne constituent pas des recettes locatives.'});
     }
@@ -11708,7 +12002,7 @@ let rowParts=list.map(r=>{
             amount:`<span class="${r.direction==='Recette'?'green':'red'}">${r.direction==='Recette'?'+':'−'} ${money(r.amount,2)}</span>`};
         act=actions(r);
     }
-    else if(kind==='leases'){cellMap={tenant:esc(r.tenant)+`<span class="cell-sub">${esc(r.email)}</span>`,property:esc(label(rec(r.property_id))),bail:`${date(r.start)} → ${date(r.end)}<span class="cell-sub">${esc(r.type)}</span>`,rent:`${money(r.rent,2)}<span class="cell-sub">Charges : ${money(r.charges,2)} / mois</span>`,status:badge(r.status)};act=actions(r);}
+    else if(kind==='leases'){let expiry=leaseExpiryAlert(r);cellMap={tenant:esc(r.tenant)+`<span class="cell-sub">${esc(r.email)}</span>`,property:esc(label(rec(r.property_id))),bail:`${date(r.start)} → ${date(r.end)}<span class="cell-sub">${esc(r.type)} · ${leaseDurationLabel(r)}${expiry?' · '+esc(expiry.label):''}</span>`,rent:`${money(r.rent,2)}<span class="cell-sub">Charges : ${money(r.charges,2)} / mois</span>`,status:badge(r.status)};act=actions(r);}
     else if(kind==='calls'){cellMap={tenant:`${esc(label(rec(r.lease_id)))}<span class="cell-sub">${esc(r.period)} · ${esc(sciname(r.sci))}</span>`,due:date(r.due),called:money((+r.rent||0)+(+r.charges||0),2),paid:money(paid(r),2),status:badge(callStatus(r))};act=actions(r,due(r)>.005?`<button data-pay="${r.id}" title="Encaisser un paiement">${icon('wallet')}</button>`:`<button data-receipt="${r.id}" title="Télécharger la quittance">${icon('file')}</button>`);}
     else if(kind==='partners'){cellMap={name:esc(r.name)+`<span class="cell-sub">${esc(r.email)}</span>`,role:esc(r.role),shares:num(r.shares),participation:totalShares?num(r.shares/totalShares*100)+' %':'—',cca:`<span class="${Number(r.cca)<0?'red':''}">${money(r.cca,2)}</span>`};act=actions(r);}
     else if(kind==='loans'){cellMap={name:esc(r.name)+`<span class="cell-sub">${esc(r.bank)}</span>`,principal:money(r.principal),balance:`${money(r.balance)}<span class="cell-sub">Situation au ${date(r.balance_date)}</span>`,rate:`${num(r.rate)} %<span class="cell-sub">${money(r.monthly,2)} / mois</span>`,end:date(r.end)};act=actions(r);}
@@ -12894,7 +13188,7 @@ function declExportModal(){
 }
 
 function identity(s){let openTxt=s.opening&&Number(s.opening)!==0?money(s.opening,2)+(s.opening_date?' au '+date(s.opening_date):''):'—';return `<div class="settings-grid"><div class="panel"><div class="panel-head"><h2>Identité de la société</h2><button data-action="edit-sci">${icon('edit')} Modifier</button></div><div class="panel-body info-grid">${[['Dénomination',s.name],['SIREN',s.siren||'Non renseigné'],['Gérant',s.manager||'Non renseigné'],['Siège social',s.address||'Non renseigné'],['Capital social',money(s.capital,2)],['Régime fiscal',s.regime||'IR'],['Clôture de l’exercice',s.closing||'31/12'],['Solde d’ouverture',openTxt]].map(([k,v])=>`<div class="info-item"><label>${k}</label><span>${esc(v)}</span></div>`).join('')}<div class="info-item" style="grid-column:1/-1"><label>Notes de gestion</label><span style="white-space:pre-wrap">${esc(s.notes||'Aucune note.')}</span></div></div></div><div class="stack"><div class="panel"><div class="panel-head"><h2>Repères de gestion · ${esc(s.regime||'IR')}</h2></div><div class="panel-body stack"><p class="sub">${s.regime==='IS'?'Préparer la déclaration 2065 et ses annexes avec une comptabilité d’engagement, les immobilisations et les amortissements. Dominis ne produit pas de liasse fiscale ni de FEC.':'Préparer les informations de la déclaration 2072 selon votre situation. Les recettes et dépenses enregistrées ne déterminent pas automatiquement le résultat foncier imposable.'}</p><p class="sub">Le gérant doit rendre compte annuellement de sa gestion aux associés (article 1856 du Code civil). Les modalités de décision dépendent notamment des statuts.</p><button data-add="tasks">${icon('calendar')} Ajouter une échéance de suivi</button><button data-action="annual-report">${icon('file')} Préparer une synthèse annuelle</button><p class="sub">Les dates fiscales sont à vérifier chaque année. Aucun calendrier légal automatique n’est imposé par l’application.</p></div></div><div class="panel"><div class="panel-body"><h3 class="red">Suppression de la SCI</h3><p class="sub" style="margin:8px 0 15px">Cette action supprime la société et toutes ses données liées. Exportez une sauvegarde complète auparavant.</p><button class="danger" data-action="delete-sci">${icon('trash')} Supprimer cette SCI</button><button class="danger" data-action="manage-deletions" style="margin-top:8px">${icon('trash')} Gérer la suppression</button><p class="compact-note" style="margin-top:10px">Vider une seule page de cette SCI, sans toucher aux autres sociétés.</p></div></div></div></div>`;}
-function settingsGeneral(){return `<div class="settings-grid"><div class="stack"><section class="panel"><div class="panel-head"><h2>Apparence & préférences</h2>${icon('sun')}</div><div class="panel-body"><div class="setting-row"><div><h3>Thème de l’interface</h3><p>Le même soin, de jour comme de nuit.</p></div><div class="theme-choice"><button data-theme="dark" class="${S.settings.theme==='dark'?'active':''}">${icon('moon')} Sombre</button><button data-theme="light" class="${S.settings.theme==='light'?'active':''}">${icon('sun')} Clair</button></div></div><div class="setting-row"><div><h3>Navigation compacte</h3><p>Une barre latérale discrète, plus d’espace.</p></div><button class="toggle ${S.settings.collapsed?'on':''}" data-action="collapse" aria-label="Navigation compacte" aria-pressed="${!!S.settings.collapsed}"></button></div><div class="setting-row"><div><h3>Nom de votre espace</h3><p>Affiché dans la barre latérale.</p></div><button data-action="rename-space">${icon('edit')} Modifier</button></div><div class="setting-row"><div><h3>Sauvegarde à la fermeture</h3><p>Copie complète dans le dossier sauvegardes/.</p></div><button class="toggle ${S.settings.auto_backup?'on':''}" data-action="auto-backup" aria-label="Sauvegarde à la fermeture" aria-pressed="${!!S.settings.auto_backup}"></button></div><div class="setting-row"><div><h3>Sauvegarde hebdomadaire</h3><p>Copie de data.db au premier lancement de la semaine ; deux fichiers maximum dans auto-save/.</p></div><button class="toggle ${S.settings.weekly_auto_save?'on':''}" data-action="weekly-auto-save" aria-label="Sauvegarde hebdomadaire" aria-pressed="${!!S.settings.weekly_auto_save}"></button></div><div class="setting-row"><div><h3>Multitâche</h3><p>Personnalisez le flou d’arrière-plan, le déplacement et la fermeture des menus.</p></div><button data-multitask-open>Régler le multitâche</button></div></div></section><section class="panel"><div class="panel-head"><h2>Ordre de navigation</h2>${icon('panel')}</div><div class="panel-body"><p class="sub">Déplacez les pages avec les flèches. Vos nouvelles SCI apparaissent automatiquement.</p><div class="order-item locked">${icon('grid')} Tableau de bord <span style="margin-left:auto">${icon('lock')}</span></div>${navOrder().map((id,i,a)=>`<div class="order-item">${navIcon(id)}${esc(navName(id))}<div class="actions"><button data-move="${id}" data-dir="-1" ${!i?'disabled':''} title="Monter">${icon('up')}</button><button data-move="${id}" data-dir="1" ${i===a.length-1?'disabled':''} title="Descendre">${icon('down')}</button></div></div>`).join('')}<div class="order-item locked">${icon('settings')} Paramètres <span style="margin-left:auto">${icon('lock')}</span></div><p class="compact-note">Tableau de bord reste en premier, Paramètres en dernier. Quitter est une action distincte.</p></div></section></div><div class="stack"><section class="panel"><div class="panel-head"><h2>Vos données vous appartiennent</h2>${icon('database')}</div><div class="panel-body"><div class="setting-row"><div><h3>Importer des données</h3><p>JSON Dominis, CSV ou Excel (.xlsx) de mouvements multi-SCI.<br>Aperçu et destinations avant validation.</p></div><button data-action="import">${icon('upload')} Importer</button></div><div class="setting-row"><div><h3>Exporter une sélection</h3><p>Choisissez les SCI, les données et le format.</p></div><button data-action="export">${icon('download')} Exporter</button></div><div class="setting-row"><div><h3>Sauvegarde complète</h3><p>Toutes les SCI, pièces jointes et préférences.<br>${S.settings.last_backup?'Dernière : '+new Date(S.settings.last_backup).toLocaleString('fr-FR'):'Aucune sauvegarde manuelle enregistrée.'}</p></div><button class="primary" data-action="backup">${icon('database')} Sauvegarder</button></div><div class="setting-row"><div><h3>Restaurer une sauvegarde</h3><p>Remplace l’ensemble de l’espace. Une copie<br>de sécurité est créée avant restauration.</p></div><button data-action="restore">${icon('clock')} Restaurer</button></div></div></section><section class="panel"><div class="panel-head"><h2>Stockage & confidentialité</h2>${icon('lock')}</div><div class="panel-body stack"><div class="row between"><span class="sub">Base locale</span><span class="pill green"><span class="status-dot"></span>data.db · ${num(S.db_size/1024/1024)} Mo</span></div><p class="sub">Aucune télémétrie. La gestion de vos données fonctionne hors ligne. Seule la vérification des versions contacte GitHub, sans transmettre vos données patrimoniales. Documents, réglages et historique sont stockés dans SQLite. La base n’est pas chiffrée : protégez votre session et vos sauvegardes.</p><p class="sub">Usage local, mono-utilisateur. Ne placez pas une base ouverte sur un partage réseau ou dans une synchronisation cloud.</p>${S.preview?'<div class="notice" style="margin:0">Aperçu hébergé : utilisez des données fictives uniquement. Le téléchargement et les lanceurs sont destinés à l’usage local.</div>':''}</div></section>${S.settings.demo?`<section class="panel"><div class="panel-body"><h3>Données de démonstration</h3><p class="sub" style="margin:8px 0 14px">Efface toutes les données de cet espace démo, y compris vos ajouts. Sauvegardez-les avant de repartir d’un espace vierge.</p><button class="danger" data-action="reset-demo">${icon('trash')} Vider l’espace de démonstration</button></div></section>`:''}</div><section class="panel" style="grid-column:1/-1"><div class="panel-head"><h2>Journal d’activité</h2><span class="sub">80 dernières actions</span></div><div class="panel-body audit-list">${S.audit.map(r=>`<div class="audit-line"><time>${esc(new Date(r.at).toLocaleString('fr-FR'))}</time><strong style="min-width:90px">${esc(r.action)}</strong><span class="muted">${esc(r.detail)}</span></div>`).join('')||'<p class="sub">Aucune action enregistrée.</p>'}</div></section></div>`;}
+function settingsGeneral(){return `<div class="settings-grid"><div class="stack"><section class="panel"><div class="panel-head"><h2>Apparence & préférences</h2>${icon('sun')}</div><div class="panel-body"><div class="setting-row"><div><h3>Thème de l’interface</h3><p>Le même soin, de jour comme de nuit.</p></div><div class="theme-choice"><button data-theme="dark" class="${S.settings.theme==='dark'?'active':''}">${icon('moon')} Sombre</button><button data-theme="light" class="${S.settings.theme==='light'?'active':''}">${icon('sun')} Clair</button></div></div><div class="setting-row"><div><h3>Navigation compacte</h3><p>Une barre latérale discrète, plus d’espace.</p></div><button class="toggle ${S.settings.collapsed?'on':''}" data-action="collapse" aria-label="Navigation compacte" aria-pressed="${!!S.settings.collapsed}"></button></div><div class="setting-row"><div><h3>Nom de votre espace</h3><p>Affiché dans la barre latérale.</p></div><button data-action="rename-space">${icon('edit')} Modifier</button></div><div class="setting-row"><div><h3>Sauvegarde à la fermeture</h3><p>Copie complète dans le dossier sauvegardes/.</p></div><button class="toggle ${S.settings.auto_backup?'on':''}" data-action="auto-backup" aria-label="Sauvegarde à la fermeture" aria-pressed="${!!S.settings.auto_backup}"></button></div><div class="setting-row"><div><h3>Sauvegarde hebdomadaire</h3><p>Copie de data.db au premier lancement de la semaine ; deux fichiers maximum dans auto-save/.</p></div><button class="toggle ${S.settings.weekly_auto_save?'on':''}" data-action="weekly-auto-save" aria-label="Sauvegarde hebdomadaire" aria-pressed="${!!S.settings.weekly_auto_save}"></button></div><div class="setting-row"><div><h3>Multitâche</h3><p>Personnalisez le flou d’arrière-plan, le déplacement et la fermeture des menus.</p></div><button data-multitask-open>Régler le multitâche</button></div></div></section><section class="panel"><div class="panel-head"><h2>Ordre de navigation</h2>${icon('panel')}</div><div class="panel-body"><p class="sub">Déplacez les pages avec les flèches. Vos nouvelles SCI apparaissent automatiquement.</p><div class="order-item locked">${icon('grid')} Tableau de bord <span style="margin-left:auto">${icon('lock')}</span></div>${navOrder().map((id,i,a)=>`<div class="order-item">${navIcon(id)}${esc(navName(id))}<div class="actions"><button data-move="${id}" data-dir="-1" ${!i?'disabled':''} title="Monter">${icon('up')}</button><button data-move="${id}" data-dir="1" ${i===a.length-1?'disabled':''} title="Descendre">${icon('down')}</button></div></div>`).join('')}<div class="order-item locked">${icon('settings')} Paramètres <span style="margin-left:auto">${icon('lock')}</span></div><p class="compact-note">Tableau de bord reste en premier, Paramètres en dernier. Quitter est une action distincte.</p></div></section></div><div class="stack"><section class="panel"><div class="panel-head"><h2>Vos données vous appartiennent</h2>${icon('database')}</div><div class="panel-body"><div class="setting-row"><div><h3>Importer des données</h3><p>JSON Dominis, CSV ou Excel (.xlsx) de mouvements multi-SCI.<br>Aperçu et destinations avant validation.</p></div><button data-action="import">${icon('upload')} Importer</button></div><div class="setting-row"><div><h3>Exporter une sélection</h3><p>Choisissez les SCI, les données et le format.</p></div><button data-action="export">${icon('download')} Exporter</button></div><div class="setting-row"><div><h3>Sauvegarde complète</h3><p>Toutes les SCI, pièces jointes et préférences.<br>${S.settings.last_backup?'Dernière : '+new Date(S.settings.last_backup).toLocaleString('fr-FR'):'Aucune sauvegarde manuelle enregistrée.'}</p></div><button class="primary" data-action="backup">${icon('database')} Sauvegarder</button></div><div class="setting-row"><div><h3>Restaurer une sauvegarde</h3><p>Remplace l’ensemble de l’espace. Une copie<br>de sécurité est créée avant restauration.</p></div><button data-action="restore">${icon('clock')} Restaurer</button></div></div></section><section class="panel"><div class="panel-head"><h2>Stockage & confidentialité</h2>${icon('lock')}</div><div class="panel-body stack"><div class="row between"><span class="sub">Base locale</span><span class="pill green"><span class="status-dot"></span>data.db · ${num(S.db_size/1024/1024)} Mo</span></div><div class="setting-row"><div><h3>Copies locales</h3><p>${S.backup_report?.weekly?`${S.backup_report.weekly.files.length} copie(s) hebdomadaire(s) reconnue(s) dans auto-save/ · ${S.backup_report.safety?.count||0} copie(s) de sécurité reconnue(s) dans sauvegardes/.`:'État des copies locales indisponible.'}</p></div><button data-action="backup-report">Aperçu du nettoyage</button></div><p class="sub">Aucune télémétrie. La gestion de vos données fonctionne hors ligne. Seule la vérification des versions contacte GitHub, sans transmettre vos données patrimoniales. Documents, réglages et historique sont stockés dans SQLite. La base n’est pas chiffrée : protégez votre session et vos sauvegardes.</p><p class="sub">Usage local, mono-utilisateur. Ne placez pas une base ouverte sur un partage réseau ou dans une synchronisation cloud.</p>${S.preview?'<div class="notice" style="margin:0">Aperçu hébergé : utilisez des données fictives uniquement. Le téléchargement et les lanceurs sont destinés à l’usage local.</div>':''}</div></section>${S.settings.demo?`<section class="panel"><div class="panel-body"><h3>Données de démonstration</h3><p class="sub" style="margin:8px 0 14px">Efface toutes les données de cet espace démo, y compris vos ajouts. Sauvegardez-les avant de repartir d’un espace vierge.</p><button class="danger" data-action="reset-demo">${icon('trash')} Vider l’espace de démonstration</button></div></section>`:''}</div><section class="panel" style="grid-column:1/-1"><div class="panel-head"><h2>Journal d’activité</h2><span class="sub">80 dernières actions</span></div><div class="panel-body audit-list">${S.audit.map(r=>`<div class="audit-line"><time>${esc(new Date(r.at).toLocaleString('fr-FR'))}</time><strong style="min-width:90px">${esc(r.action)}</strong><span class="muted">${esc(r.detail)}</span></div>`).join('')||'<p class="sub">Aucune action enregistrée.</p>'}</div></section></div>`;}
 /* ---------------------------------------------------------------------------
    Tri des tableaux : un clic sur l'en-tête d'une colonne trie dans cet ordre
    croissant → décroissant → ordre d'origine. Le tri ne déplace que les lignes
@@ -13453,9 +13747,10 @@ function restoreModal(){openModal('Restaurer tout l’espace',`<div class="notic
 function callsModal(){if(!currentSCI())return;openModal('Appeler les loyers du mois',`<div class="notice">SCI destinataire : <strong>${esc(currentSCI().name)}</strong>.<br>Un appel est créé pour chaque bail actif du mois. Les doublons bail/mois sont ignorés. Vérifiez les proratas et les dates d’exigibilité : la date par défaut est le 5.</div>${field('period','Mois à appeler','month',today().slice(0,7),null,true)}`,`<button data-action="close-modal">Annuler</button><button class="primary" id="generate-confirm">Générer les appels</button>`);$('#generate-confirm').onclick=async()=>{let b=$('#generate-confirm');b.disabled=true;try{let r=await (await api('generate-calls',{sci:page,period:$('#f-period').value})).json();closeModal(true);await refresh();notify(r.count+' appels créés. Vérifiez les proratas.');}catch(e){modalError(e);b.disabled=false;}};}
 function receipt(id){let c=rec(id),l=rec(c.lease_id),s=sci(c.sci),p=rec(l?.property_id);if(due(c)>.005)return notify('La quittance nécessite le règlement intégral.',true);let total=Number(c.rent||0)+Number(c.charges||0);let doc=`<!doctype html><html lang="fr"><meta charset="utf-8"><title>Quittance de loyer</title><style>body{font:15px Arial;color:#263028;max-width:760px;margin:60px auto;padding:35px}h1{font:36px Georgia}header{border-bottom:2px solid #b49c67;padding-bottom:25px}p{line-height:1.8}table{width:100%;margin:30px 0;border-collapse:collapse}td{padding:15px;border-bottom:1px solid #ddd}small{color:#666}.right{text-align:right}@media print{body{margin:0}button{display:none}}</style><header><small>DOMINIS · GESTION PATRIMONIALE</small><h1>Quittance de loyer</h1><p>Période : <strong>${esc(c.period)}</strong></p></header><p><strong>Bailleur :</strong> ${esc(s.name)}<br>${esc(s.address)}<br><strong>Locataire :</strong> ${esc(l?.tenant)}<br><strong>Bien loué :</strong> ${esc(p?.address)}</p><p>Le bailleur reconnaît avoir reçu le règlement intégral des sommes indiquées ci-dessous pour la période précisée et en donne quittance, sous réserve des droits du bailleur et des sommes pouvant rester dues pour d’autres périodes.</p><table><tr><td>Loyer hors charges</td><td class="right">${money(c.rent,2)}</td></tr><tr><td>Charges</td><td class="right">${money(c.charges,2)}</td></tr><tr><td><strong>Total payé</strong></td><td class="right"><strong>${money(total,2)}</strong></td></tr></table><p>Établie le ${date(today())}<br>Le bailleur : ${esc(s.manager||s.name)}</p><p><small>Document généré à partir des paiements enregistrés. À vérifier et à signer par le bailleur. La quittance ne vaut pas renonciation à d’autres sommes éventuellement dues.</small></p><button onclick="window.print()">Imprimer / enregistrer en PDF</button></html>`;downloadText(doc,'quittance-'+c.period+'.html');notify('Quittance HTML téléchargée. Ouvrez-la pour imprimer en PDF.');}
 function searchModal(){openModal('Retrouver l’essentiel',`<input id="global-search" type="search" placeholder="Une SCI, un locataire, un bien, un document…" aria-label="Recherche globale"><div id="search-results" class="search-results" style="margin-top:15px"></div>`);let search=()=>{let q=$('#global-search').value.toLowerCase().trim();let list=[...S.scis.map(s=>({...s,kind:'sci'})),...S.records].filter(r=>q&&Object.values(r).some(v=>typeof v==='string'&&v.toLowerCase().includes(q))).slice(0,30);$('#search-results').innerHTML=list.map(r=>`<button class="search-result" data-search-go="${r.id}" data-search-kind="${r.kind}">${icon(r.kind==='sci'?'building':'file')}<span>${esc(label(r))}<small>${r.kind==='sci'?'Société':esc(sciname(r.sci))+' · '+kindNames[r.kind]}</small></span></button>`).join('')||`<p class="sub">${q?'Aucun résultat.':'La recherche porte sur toutes les SCI et les métadonnées des documents.'}</p>`;};$('#global-search').oninput=search;search();}
+async function backupReportModal(){try{let r=await (await api('backup-report',{})).json();let w=r.weekly||{},sf=r.safety||{};let list=(a,detail=false)=>Array.isArray(a)&&a.length?`<ul style="margin:8px 0 16px;padding-left:20px;line-height:1.65">${a.map(x=>`<li><code>${esc(typeof x==='string'?x:(x.name||''))}</code>${detail&&x.reason?' — '+esc(x.reason):''}${detail&&x.error?' — '+esc(x.error):''}</li>`).join('')}</ul>`:'<p class="sub" style="margin:8px 0 16px">Aucun élément.</p>';openModal('Sauvegardes : aperçu sans suppression',`<div class="notice">Cet aperçu ne supprime rien. La rotation hebdomadaire ne supprime que les copies reconnues <code>AAAA-MM-JJ-save.db</code> dans <strong>auto-save/</strong>, en conservant les deux plus récentes.</div><h3>Copies hebdomadaires reconnues</h3>${list(w.files)}<h3>À conserver (les deux dernières)</h3>${list(w.kept)}<h3>À supprimer à la prochaine rotation réussie</h3>${list(w.to_delete)}<h3>Ignorés — jamais supprimés automatiquement</h3>${list(w.ignored,true)}${Array.isArray(w.errors)&&w.errors.length?`<h3>Erreurs de lecture</h3>${list(w.errors,true)}`:''}<h3>Copies de sécurité (sauvegardes/)</h3><p class="sub">${sf.count||0} copie(s) reconnue(s) · ${num((sf.total_size||0)/1024/1024)} Mo. Aucune purge automatique : ces copies protègent les restaurations, les fermetures et les mises à jour.</p>${list(sf.files)}${list(sf.ignored,true)}`,`<button class="primary" data-action="close-modal">Fermer</button>`);}catch(e){notify(e.message,true);}}
 async function quit(){if(closing||updateInstalling)return;if($('#modal').innerHTML&&modalDirty&&!confirm('Des modifications de formulaire ne sont pas enregistrées. Les abandonner et quitter ?'))return;openModal('Quitter en toute sérénité',`<p>Les écritures enregistrées et les réglages seront synchronisés, puis l’intégrité de la base sera vérifiée.</p><p class="sub" style="margin-top:12px">${S.settings.auto_backup?'Une sauvegarde complète sera créée dans sauvegardes/. ':''}${S.preview?'Mode aperçu : le service de démonstration restera disponible.':S.native?'La fenêtre et le processus local seront fermés.':'En mode navigateur, la fermeture automatique de l’onglet peut être bloquée ; le serveur sera bien arrêté.'}</p>`,`<button data-action="close-modal">Rester dans Dominis</button><button class="primary" id="confirm-quit">${icon('exit')} Enregistrer et quitter</button>`);$('#confirm-quit').onclick=async()=>{closing=true;$('#confirm-quit').disabled=true;try{await settingsQueue;await api('quit',{});closeModal(true);if(S.preview){notify('Intégrité vérifiée, données sauvegardées. Le service reste actif dans cet aperçu.');await refresh();}else{$('#main').innerHTML=empty('Votre espace est fermé.','Toutes les données enregistrées ont été sauvegardées. Vous pouvez fermer cet onglet.');setTimeout(()=>window.close(),400);}}catch(e){modalError(e);$('#confirm-quit')&&($('#confirm-quit').disabled=false);}finally{closing=false;}};}
 function quickModal(){openModal('Une action, sans détour',`<div class="checks">${Object.entries(kindNames).map(([k,n])=>`<button data-add="${k}" style="justify-content:flex-start">${icon('plus')}${n}</button>`).join('')}</div>`);}
-async function handleAction(a){switch(a){case'collapse':await setPref({collapsed:!S.settings.collapsed});document.body.classList.toggle('collapsed',!!S.settings.collapsed);if(page==='settings')render();break;case'bell':openBellModal();break;case'new-sci':editForm('sci');break;case'edit-sci':editForm('sci',currentSCI());break;case'delete-sci':deletion('sci',page);break;case'manage-deletions':manageDeletions();break;case'close-modal':closeModal();break;case'export':exportModal();break;case'import':importModal();break;case'backup':await settingsQueue;await download(await api('backup',{}),'dominis-sauvegarde-'+today()+'.db');await refresh();notify('Sauvegarde complète téléchargée. Conservez-la sur un support sûr.');break;case'restore':restoreModal();break;case'generate-calls':callsModal();break;case'search':searchModal();break;case'quick':quickModal();break;case'annual-report':annualReport();break;case'decl-pdf':await declPdfDownload();break;case'decl-csv':declExportModal();break;case'balance-mapping':declMappingModal();break;case'balance-assign':declAssignModal();break;case'decl-map-save':{let s=currentSCI();if(!s)break;let map={...balanceLineMap(s)};$$('[data-decl-map]').forEach(sel=>{let c=sel.dataset.declMap,v=sel.value;if(v)map[c]=v;else delete map[c];});let all={...(S.settings.decl_line_map||{})};all[s.id]=map;setPref({decl_line_map:all}).then(()=>{closeModal(true);render();notify('Classement enregistré pour '+s.name+'.');});break;}case'decl-assign-save':{let s=currentSCI();if(!s)break;let changes=[...$$('[data-decl-assign]')].map(sel=>[sel.dataset.declAssign,sel.value]);let todo=changes.filter(([id,pid])=>pid);for(const [id,pid] of todo){let r=rec(id);if(!r)continue;await api('save',{kind:'entries',id,sci:r.sci,data:{...r,property_id:pid}});}await load();closeModal(true);render();notify(todo.length+' mouvement'+(todo.length>1?'s':'')+' rattaché'+(todo.length>1?'s':'')+' à un immeuble.');break;}case'doc-folder-reset':await restoreDefaultDocFolders();break;case'doc-folder-new':newDocFolderModal();break;case'quit':await quit();break;case'auto-backup':await setPref({auto_backup:!S.settings.auto_backup});render();break;case'weekly-auto-save':await setPref({weekly_auto_save:!S.settings.weekly_auto_save});render();break;case'rename-space':openModal('Nom de votre espace',field('owner','Nom affiché','text',S.settings.owner),`<button data-action="close-modal">Annuler</button><button class="primary" id="save-owner">Enregistrer</button>`);$('#save-owner').onclick=async()=>{try{let v=$('#f-owner').value.trim();if(!v||v.length>45)throw new Error('Choisissez un nom de 1 à 45 caractères.');await setPref({owner:v});closeModal(true);render();}catch(e){modalError(e)}};break;case'reset-demo':openModal('Repartir d’un espace vierge',`<p class="sub">Toutes les SCI et données de cette démonstration seront supprimées, y compris vos ajouts. Vos préférences d’apparence sont conservées. Créez une sauvegarde avant de continuer.</p><div style="margin-top:15px">${field('confirm-demo','Saisissez EFFACER pour confirmer')}</div>`,`<button data-action="close-modal">Annuler</button><button class="danger" id="reset-confirm">Vider la démonstration</button>`);$('#reset-confirm').onclick=async()=>{try{await api('reset-demo',{confirmation:$('#f-confirm-demo').value});closeModal(true);page='dashboard';await refresh();notify('Votre espace est maintenant vierge.');}catch(e){modalError(e)}};break;}}
+async function handleAction(a){switch(a){case'collapse':await setPref({collapsed:!S.settings.collapsed});document.body.classList.toggle('collapsed',!!S.settings.collapsed);if(page==='settings')render();break;case'bell':openBellModal();break;case'new-sci':editForm('sci');break;case'edit-sci':editForm('sci',currentSCI());break;case'delete-sci':deletion('sci',page);break;case'manage-deletions':manageDeletions();break;case'close-modal':closeModal();break;case'export':exportModal();break;case'import':importModal();break;case'backup':await settingsQueue;await download(await api('backup',{}),'dominis-sauvegarde-'+today()+'.db');await refresh();notify('Sauvegarde complète téléchargée. Conservez-la sur un support sûr.');break;case'restore':restoreModal();break;case'generate-calls':callsModal();break;case'search':searchModal();break;case'quick':quickModal();break;case'annual-report':annualReport();break;case'decl-pdf':await declPdfDownload();break;case'decl-csv':declExportModal();break;case'balance-mapping':declMappingModal();break;case'balance-assign':declAssignModal();break;case'decl-map-save':{let s=currentSCI();if(!s)break;let map={...balanceLineMap(s)};$$('[data-decl-map]').forEach(sel=>{let c=sel.dataset.declMap,v=sel.value;if(v)map[c]=v;else delete map[c];});let all={...(S.settings.decl_line_map||{})};all[s.id]=map;setPref({decl_line_map:all}).then(()=>{closeModal(true);render();notify('Classement enregistré pour '+s.name+'.');});break;}case'decl-assign-save':{let s=currentSCI();if(!s)break;let changes=[...$$('[data-decl-assign]')].map(sel=>[sel.dataset.declAssign,sel.value]);let todo=changes.filter(([id,pid])=>pid);for(const [id,pid] of todo){let r=rec(id);if(!r)continue;await api('save',{kind:'entries',id,sci:r.sci,data:{...r,property_id:pid}});}await load();closeModal(true);render();notify(todo.length+' mouvement'+(todo.length>1?'s':'')+' rattaché'+(todo.length>1?'s':'')+' à un immeuble.');break;}case'doc-folder-reset':await restoreDefaultDocFolders();break;case'doc-folder-new':newDocFolderModal();break;case'quit':await quit();break;case'backup-report':await backupReportModal();break;case'auto-backup':await setPref({auto_backup:!S.settings.auto_backup});render();break;case'weekly-auto-save':await setPref({weekly_auto_save:!S.settings.weekly_auto_save});render();break;case'rename-space':openModal('Nom de votre espace',field('owner','Nom affiché','text',S.settings.owner),`<button data-action="close-modal">Annuler</button><button class="primary" id="save-owner">Enregistrer</button>`);$('#save-owner').onclick=async()=>{try{let v=$('#f-owner').value.trim();if(!v||v.length>45)throw new Error('Choisissez un nom de 1 à 45 caractères.');await setPref({owner:v});closeModal(true);render();}catch(e){modalError(e)}};break;case'reset-demo':openModal('Repartir d’un espace vierge',`<p class="sub">Toutes les SCI et données de cette démonstration seront supprimées, y compris vos ajouts. Vos préférences d’apparence sont conservées. Créez une sauvegarde avant de continuer.</p><div style="margin-top:15px">${field('confirm-demo','Saisissez EFFACER pour confirmer')}</div>`,`<button data-action="close-modal">Annuler</button><button class="danger" id="reset-confirm">Vider la démonstration</button>`);$('#reset-confirm').onclick=async()=>{try{await api('reset-demo',{confirmation:$('#f-confirm-demo').value});closeModal(true);page='dashboard';await refresh();notify('Votre espace est maintenant vierge.');}catch(e){modalError(e)}};break;}}
 document.addEventListener('click',async ev=>{let el=ev.target.closest('button,[data-nav],[data-doc-open],[data-doc-folder],[data-decl-detail],[data-decl-copy]');if(!el)return;if(Date.now()<folderDragSuppressUntil)return;try{if(updateInstalling)return;if(el.dataset.folderNew){newDocFolderModal(el.dataset.folderParent||'');return;}if(el.dataset.folderRename){renameDocFolderModal(el.dataset.folderRename);return;}if(el.dataset.folderMove){await moveDocFolder(docScope(),el.dataset.folderMove,Number(el.dataset.dir));return;}if(el.dataset.docFolder!==undefined&&el.dataset.docFolder!==null&&el.dataset.docOpen===undefined){docFolder=el.dataset.docFolder;docYear='';renderListing();return;}if(el.dataset.docOpen){await documentPreview(el.dataset.docOpen);return;}if(el.dataset.documentPreview){await documentPreview(el.dataset.documentPreview);return;}if(el.dataset.docZoom){let v=el.dataset.docZoom;if(v==='in')docPreviewStageZoom(docPreviewTargetZoom+0.25);else if(v==='out')docPreviewStageZoom(docPreviewTargetZoom-0.25);else docPreviewStageZoom(Number(v)/100);return;}if(el.dataset.docSheet!==undefined&&el.dataset.docSheet!==null){docPreviewSheetSelect(Number(el.dataset.docSheet));return;}if(el.dataset.docAppendBtn!==undefined){docAppendPick();return;}if(el.dataset.docArrange!==undefined){await docArrangeModal(el.dataset.docArrange||docPreviewId);return;}if(el.dataset.macClose){dismissMacNotification(el.dataset.macClose);return;}if(el.dataset.macView){let id=el.dataset.macView,r=rec(id);await markTaskRemindersRead(id);if(r){closeModal(true);navigate(r.sci,'tasks');editForm('tasks',r);}return;}if(el.dataset.bellView){let id=el.dataset.bellView,r=rec(id);await markTaskRemindersRead(id);closeModal(true);if(r){navigate(r.sci,'tasks');editForm('tasks',r);}return;}if(el.dataset.bellRead){await markTaskRemindersRead(el.dataset.bellRead);if($('#bell-modal-body'))openBellModal();return;}if(el.dataset.bellReadAll){for(let r of unreadReminderTasks())await markTaskRemindersRead(r.id);if($('#bell-modal-body'))openBellModal();return;}if(el.dataset.bellAgenda){closeModal(true);navigate('agenda');return;}if(el.dataset.declTab){declTab=el.dataset.declTab;render();return;}if(el.dataset.declCopy!==undefined){await declCopyAmount(el.dataset.declCopy,el.dataset.declLabel||'');return;}if(el.dataset.declDetail){declDetailModal(el.dataset.declDetail);return;}if(el.dataset.declCsv){await declCsvDownload(el.dataset.declCsv);return;}if(el.dataset.tableConfig){openTableColumnsModal(el.dataset.tableConfig);return;}
 if(el.dataset.tableDensity){await saveTableView(el.dataset.tableKind,{density:el.dataset.tableDensity});refreshTableViewUi(el.dataset.tableKind);return;}
 if(el.dataset.tableOpt){let tk=el.dataset.tableKind,cur=tableView(tk);await saveTableView(tk,{[el.dataset.tableOpt]:!cur[el.dataset.tableOpt]});refreshTableViewUi(tk);return;}if(el.dataset.colToggle){let k=el.dataset.colKind,cid=el.dataset.colToggle,cols=getTableColumns(k),c=cols.find(x=>x.id===cid);if(c){if(c.visible&&cols.filter(x=>x.visible).length<=1)return;c.visible=!c.visible;await saveTableColumns(k,cols);if(tableKindOf(k)==='entries_preview')render();else renderListing();if($('#col-config-wrap'))$('#col-config-wrap').innerHTML=renderTableColumnsList(k);}return;}if(el.dataset.colMove){let k=el.dataset.colKind,cid=el.dataset.colMove,dir=Number(el.dataset.dir),cols=getTableColumns(k),i=cols.findIndex(x=>x.id===cid),j=i+dir;if(i>=0&&j>=0&&j<cols.length){[cols[i],cols[j]]=[cols[j],cols[i]];await saveTableColumns(k,cols);if(tableKindOf(k)==='entries_preview')render();else renderListing();if($('#col-config-wrap'))$('#col-config-wrap').innerHTML=renderTableColumnsList(k);}return;}if(el.dataset.colReset){// Réinitialisation explicite : ce tableau retrouve l'ordre et la visibilité par défaut, sans toucher aux autres tableaux (même ceux du même type).
@@ -13530,11 +13825,13 @@ def set_macos_identity():
 
 def main():
     global DB,SERVER,WINDOW,PREVIEW,START_HOST,START_PORT,START_DESKTOP,START_NO_BROWSER
-    global AUTO_SAVE_NOTICE, PRIMARY_DB_MISSING
+    global AUTO_SAVE_NOTICE, AUTO_SAVE_PRUNE_REPORT, PRIMARY_DB_MISSING
     parser=argparse.ArgumentParser(description='Dominis — gestion locale multi-SCI')
     parser.add_argument('--db',default=str(ROOT/'data.db'));parser.add_argument('--port',type=int,default=8765)
-    parser.add_argument('--host',default='127.0.0.1');parser.add_argument('--preview',action='store_true');parser.add_argument('--demo',action='store_true');parser.add_argument('--desktop',action='store_true');parser.add_argument('--no-browser',action='store_true')
+    parser.add_argument('--host',default='127.0.0.1');parser.add_argument('--preview',action='store_true');parser.add_argument('--demo',action='store_true');parser.add_argument('--desktop',action='store_true');parser.add_argument('--no-browser',action='store_true');parser.add_argument('--auto-save-report',action='store_true',help='Affiche les copies hebdomadaires à conserver/supprimer sans rien supprimer, puis quitte.')
     a=parser.parse_args();DB=Path(a.db).resolve();PREVIEW=a.preview
+    if a.auto_save_report:
+        print_backup_report();return 0
     START_HOST,START_PORT,START_DESKTOP,START_NO_BROWSER=a.host,a.port,a.desktop,a.no_browser
     EXIT_READY.clear()
     AUTO_SAVE_NOTICE = None
@@ -13549,7 +13846,14 @@ def main():
         try:
             saved = maybe_create_weekly_auto_save()
             if saved:
-                AUTO_SAVE_NOTICE = {'error': False, 'message': 'Sauvegarde hebdomadaire créée : ' + saved.name}
+                prune_problems = []
+                if AUTO_SAVE_PRUNE_REPORT:
+                    prune_problems = AUTO_SAVE_PRUNE_REPORT.get('errors', []) + AUTO_SAVE_PRUNE_REPORT.get('delete_errors', [])
+                if prune_problems:
+                    first = prune_problems[0]
+                    AUTO_SAVE_NOTICE = {'error': True, 'message': 'Sauvegarde hebdomadaire créée : ' + saved.name + '. Nettoyage incomplet : ' + str(first.get('name', '?')) + ' (' + str(first.get('error', 'erreur inconnue')) + ').'}
+                else:
+                    AUTO_SAVE_NOTICE = {'error': False, 'message': 'Sauvegarde hebdomadaire créée : ' + saved.name}
         except Exception as e:
             AUTO_SAVE_NOTICE = {'error': True, 'message': 'Sauvegarde hebdomadaire impossible : ' + str(e)}
             print(AUTO_SAVE_NOTICE['message'], flush=True)
