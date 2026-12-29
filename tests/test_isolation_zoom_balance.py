@@ -87,24 +87,26 @@ class DocumentZoomTests(unittest.TestCase):
         self.assertIn('width:100%', stage)
         self.assertIn('height:100%', stage)
         self.assertNotIn('--doc-zoom', stage)
-        # Centrage sûr : margin:auto tombe à zéro quand le document déborde,
-        # ce qui laisse le défilement atteindre le début du contenu.
-        self.assertIn('.doc-preview-stage>*{margin:auto}', HTML)
+        # v0.1.8 : le centrage passe par un positionnement absolu à 50 % avec
+        # transform-origin, puis un décalage calculé — le défilement atteint
+        # toujours le début du contenu quand il déborde.
+        self.assertIn('.doc-preview-stage>*{position:absolute;left:50%;top:50%;margin:0;transform-origin:top left', HTML)
 
     def test_sheet_text_follows_the_zoom(self):
-        # Les cellules avaient une taille en pixels fixes : le zoom ne changeait
-        # que le cadre. Ces règles sont la correction du défaut.
-        self.assertIn('.doc-preview-sheet th{font-size:calc(9px * var(--doc-zoom,1));padding:calc(12px * var(--doc-zoom,1)) calc(20px * var(--doc-zoom,1))}', HTML)
-        self.assertIn('.doc-preview-sheet td{font-size:calc(11px * var(--doc-zoom,1));padding:calc(14px * var(--doc-zoom,1)) calc(20px * var(--doc-zoom,1))}', HTML)
+        # v0.1.8 : les cellules gardent leur taille de base et la feuille
+        # entière est mise à l'échelle par la scène d'aperçu, texte compris.
+        self.assertIn('.doc-preview-sheet th{font-size:12px;padding:12px 20px;', HTML)
+        self.assertIn('.doc-preview-sheet td{font-size:13px;padding:14px 20px}', HTML)
         self.assertIn('doc-preview-sheet-stage', HTML)
+        self.assertIn('doc.style.transform=', HTML)
+        self.assertIn('scale(${zoom})', HTML)
 
     def test_the_document_is_resized_not_transformed(self):
-        # Un cadre mis à l'échelle par transform restait flou et débordait du
-        # conteneur : le document est désormais une boîte réelle, dimensionnée
-        # par le facteur de zoom, que le navigateur redessine à la bonne taille.
-        doc = between('.doc-preview-doc{', '}')
-        self.assertIn('width:calc(100% * var(--doc-zoom,1))', doc)
-        self.assertIn('height:calc(100% * var(--doc-zoom,1))', doc)
+        # v0.1.8 : la scène est redimensionnée en pixels réels par le facteur
+        # de zoom (puis l'enfant est calé par translation/échelle), et les
+        # pages PDF.js sont disposées en boîtes réelles par layoutPdf().
+        self.assertIn("stage.style.width=Math.ceil(width)+'px';stage.style.height=Math.ceil(height)+'px';", HTML)
+        self.assertIn('function layoutPdf(', HTML)
         frame = between('.doc-preview-frame{', '}')
         self.assertIn('width:100%', frame)
         self.assertIn('height:100%', frame)
@@ -114,22 +116,26 @@ class DocumentZoomTests(unittest.TestCase):
     def test_zoom_stays_centred_on_the_same_document_point(self):
         # Le point du document placé au centre de la zone avant le zoom est
         # ramené au centre après redimensionnement : plus de dérive à gauche.
+        # v0.1.8 : ancrage par docPreviewAnchor()/pdfAnchor(), recentrage par
+        # le calcul direct de la position de défilement.
         self.assertIn('function docPreviewAnchor(', HTML)
-        self.assertIn('vp.scrollLeft=Math.max(0,vp.scrollLeft+(dr.left+anchor.x*dr.width)-(vr.left+vr.width/2));', HTML)
-        self.assertIn('vp.scrollTop=Math.max(0,vp.scrollTop+(dr.top+anchor.y*dr.height)-(vr.top+vr.height/2));', HTML)
-        self.assertIn('let anchor=docPreviewAnchor(opts.x,opts.y);', HTML)
+        self.assertIn('function pdfAnchor(', HTML)
+        self.assertIn('vp.scrollLeft=Math.round(width*anchor.x-anchor.px);', HTML)
+        self.assertIn('vp.scrollTop=Math.round(height*anchor.y-anchor.py);', HTML)
+        self.assertIn('vp.scrollLeft=Math.round(anchor?b.left+b.width*anchor.x-anchor.px:(extent-vw)/2);', HTML)
+        self.assertIn('docPreviewAnchor(opts.x,opts.y)', HTML)
 
     def test_zoom_controls_and_bounds(self):
         self.assertIn('function docPreviewClampZoom(z){', HTML)
-        self.assertIn('return Math.min(4,Math.max(0.25,Math.round(n*100)/100));', HTML)
-        # Le curseur applique la valeur immédiatement, les boutons l'animent.
-        self.assertIn("if(ev.target.id==='doc-zoom-range'){docPreviewStageZoom((Number(ev.target.value)||100)/100,{instant:true});}", HTML)
-        self.assertIn("if(v==='in')docPreviewStageZoom(docPreviewZoom+0.25);else if(v==='out')docPreviewStageZoom(docPreviewZoom-0.25);", HTML)
+        self.assertIn('return Math.min(4,Math.max(0.25,Math.round(n*1000)/1000));', HTML)
+        # Le curseur et les boutons passent par le même facteur borné.
+        self.assertIn("if(ev.target.id==='doc-zoom-range'){docPreviewStageZoom((Number(ev.target.value)||100)/100);}", HTML)
+        self.assertIn("if(v==='in')docPreviewStageZoom(docPreviewTargetZoom+0.25,{instant:true});else if(v==='out')docPreviewStageZoom(docPreviewTargetZoom-0.25,{instant:true});else docPreviewStageZoom(Number(v)/100);", HTML)
         # Le libellé et le curseur suivent toujours le facteur réellement appliqué.
-        self.assertIn("label.textContent='×'+zoom.toFixed(2).replace('.',',')", HTML)
-        # Ctrl + molette : le zoom suit le curseur.
+        self.assertIn("label.textContent=pct+' %'", HTML)
+        # Ctrl + molette sur la zone d'aperçu : le zoom suit le curseur.
         self.assertIn('function docPreviewWheel(ev){', HTML)
-        self.assertIn("document.addEventListener('wheel',docPreviewWheel,{passive:false});", HTML)
+        self.assertIn("addEventListener('wheel',docPreviewWheel,{passive:false})", HTML)
 
 
 class BalancePageTests(unittest.TestCase):
