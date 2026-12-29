@@ -417,7 +417,7 @@ class DominisTests(unittest.TestCase):
         # au centre après redimensionnement, et la zone de visualisation garde
         # sa taille (seul le document est mis à l'échelle).
         self.assertIn('function docPreviewAnchor(', app.HTML)
-        self.assertIn('vp.scrollLeft=Math.max(0,vp.scrollLeft+(dr.left+anchor.x*dr.width)-(vr.left+vr.width/2));', app.HTML)
+        self.assertIn('vp.scrollLeft=Math.round(width*anchor.x-anchor.px);', app.HTML)
         self.assertIn('.doc-preview-stage{width:100%;height:100%;min-width:100%;min-height:100%', app.HTML)
         self.assertIn('id="doc-preview-doc"', app.HTML)
         # Une seule colonne « SCI » avec pastille de couleur : la colonne

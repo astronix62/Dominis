@@ -285,7 +285,7 @@ class DocFoldersPerSciTests(FilterAndFolderTestCase):
         self.assertIn('function sciDocFolders', app.HTML)
         self.assertIn('function docScope()', app.HTML)
         self.assertIn("doc_folders_by_sci", app.HTML)
-        self.assertIn('resolveDocFolder(r){\n    let folders=sciDocFolders(r?.sci);', app.HTML)
+        self.assertIn('function resolveDocFolder(r,folders=sciDocFolders(r?.sci)){', app.HTML)
         # Les compteurs de dossiers ne mélangent plus les sociétés.
         self.assertIn("rows('documents',scoped)", app.HTML)
         self.assertNotIn("function folderDocCount(id){return rows('documents')", app.HTML)
@@ -301,9 +301,10 @@ class DocFoldersPerSciTests(FilterAndFolderTestCase):
 
 
 class VersionTests(unittest.TestCase):
-    def test_application_version_is_v005(self):
-        self.assertEqual(app.APP_VERSION, 'v0.0.5')
+    def test_application_version_is_v018(self):
+        self.assertEqual(app.APP_VERSION, 'v0.1.8')
 
 
 if __name__ == '__main__':
     unittest.main()
+

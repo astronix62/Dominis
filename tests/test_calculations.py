@@ -5,6 +5,7 @@ le bloc de calcul extrait de `Dominis.py` avec Node.js : ils reproduisent le
 cas signalé d'un « solde calculé à ce jour » bloqué à 0 € malgré des mouvements.
 """
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -15,9 +16,16 @@ from test_dominis import app
 
 
 def calculation_block():
-    start = app.HTML.index('function paid(c){')
+    # v0.1.8 : paid() s'appuie sur l'index recordsIndex(), défini juste avant.
+    anchor = 'let dataIndex=null;'
+    start = app.HTML.index(anchor) if anchor in app.HTML else app.HTML.index('function paid(c){')
     end = app.HTML.index('async function api(', start)
-    return app.HTML[start:end]
+    block = app.HTML[start:end]
+    # Le harnais fige today()/yr() : retirer les définitions du bloc extrait
+    # pour éviter les redéclarations, leurs versions réelles couvrent ce span.
+    block = re.sub(r'^const today=.*$', '', block, flags=re.MULTILINE)
+    block = re.sub(r'^const yr=.*$', '', block, flags=re.MULTILINE)
+    return block
 
 
 def entry(ident, sci, date, amount, direction='Recette', **extra):
@@ -39,17 +47,21 @@ def lease_record(ident, sci_id, property_id, start, end, status='Actif'):
 @unittest.skipUnless(shutil.which('node'), 'Node.js est nécessaire pour exécuter les calculs de l’interface')
 class CalculationTests(unittest.TestCase):
     def metrics(self, scis, records, calls=()):
+        block = calculation_block()
+        # v0.1.8 : le bloc extrait définit déjà rows() via recordsIndex().
+        rows_stub = '' if 'function rows(' in block else \
+            "const rows=(kind,sci)=>S.records.filter(r=>r.kind===kind&&(!sci||r.sci===sci));\n"
         source = """
 const S = %s;
-const rows=(kind,sci)=>S.records.filter(r=>r.kind===kind&&(!sci||r.sci===sci));
-const today=()=>'2026-10-20';
+%sconst today=()=>'2026-10-20';
 const yr=()=>true;
 %s
 const leaseAlert=end=>{let a=leaseExpiryAlert({start:'2023-01-15',end,status:'Actif'});return a?a.level:null;};
 const out={total:metrics(),pers:S.scis.map(s=>metrics(s.id)),leaseAlerts:{expired:leaseAlert('2026-09-30'),twoMonths:leaseAlert('2026-11-30'),threeMonths:leaseAlert('2026-12-31'),later:leaseAlert('2027-03-31')},leaseDuration:leaseDurationLabel({start:'2023-01-15',end:'2026-04-20'})};
 console.log(JSON.stringify(out));
-""" % (json.dumps({'scis': scis, 'records': list(records) + list(calls)}, ensure_ascii=False),
-       calculation_block())
+""" % (json.dumps({'scis': scis, 'records': list(records) + list(calls),
+                 'settings': {'year': 'all'}}, ensure_ascii=False),
+       rows_stub, block)
         with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False, encoding='utf-8') as f:
             f.write(source)
             path = f.name
