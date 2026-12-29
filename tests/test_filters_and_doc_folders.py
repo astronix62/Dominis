@@ -23,10 +23,12 @@ PNG = b'\x89PNG\r\n\x1a\n' + b'\x00' * 24
 HTML_TRAP = b'<html><script>alert(1)</script></html>'
 
 
-def open_url(url, data=None, token=None):
+def open_url(url, data=None, token=None, headers_extra=None):
     headers = {'Content-Type': 'application/json'}
     if token is not None:
         headers['X-Dominis-Token'] = token
+    if headers_extra:
+        headers.update(headers_extra)
     body = json.dumps(data).encode() if data is not None else None
     return LOCAL_OPENER.open(Request(url, data=body, headers=headers), timeout=5)
 
@@ -130,6 +132,30 @@ class DocumentViewTests(FilterAndFolderTestCase):
         with open_url(self.base + '/api/document?id=' + ident + '&token=' + app.TOKEN) as r:
             self.assertTrue(r.headers['Content-Disposition'].startswith('attachment;'))
             self.assertEqual(r.headers['Content-Type'], 'application/octet-stream')
+
+    def test_pdf_preview_supports_single_http_ranges_for_fast_page_loading(self):
+        sci, _ = self.two_scis()
+        ident = self.add_document(sci, 'rapport-lourd.pdf', 'application/pdf', PDF)
+        url = self.base + '/api/document-view?id=' + ident + '&token=' + app.TOKEN
+
+        with open_url(url, token=app.TOKEN, headers_extra={'Range': 'bytes=0-3'}) as r:
+            self.assertEqual(r.status, 206)
+            self.assertEqual(r.headers['Accept-Ranges'], 'bytes')
+            self.assertEqual(r.headers['Content-Range'], f'bytes 0-3/{len(PDF)}')
+            self.assertEqual(r.read(), PDF[:4])
+
+        with open_url(url, token=app.TOKEN, headers_extra={'Range': 'bytes=-4'}) as r:
+            self.assertEqual(r.status, 206)
+            self.assertEqual(r.read(), PDF[-4:])
+
+        with self.assertRaises(HTTPError) as ctx:
+            open_url(url, token=app.TOKEN, headers_extra={'Range': f'bytes={len(PDF)}-'})
+        self.assertEqual(ctx.exception.code, 416)
+        self.assertEqual(app.parse_http_range('bytes=2-5', 10), (2, 5))
+        self.assertEqual(app.parse_http_range('bytes=8-', 10), (8, 9))
+        self.assertEqual(app.parse_http_range('bytes=-3', 10), (7, 9))
+        with self.assertRaises(ValueError):
+            app.parse_http_range('bytes=0-1,3-4', 10)
 
     def test_preview_payload_points_to_the_inline_endpoint(self):
         sci, _ = self.two_scis()

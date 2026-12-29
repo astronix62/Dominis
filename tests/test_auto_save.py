@@ -231,7 +231,14 @@ class WeeklyAutoSaveTests(unittest.TestCase):
         report = app.backup_folders_report()
         self.assertEqual(report['safety']['count'], 3)
         self.assertEqual(report['safety']['total_size'], 27)
-        self.assertIn('Aucune suppression automatique', report['safety']['retention'])
+        self.assertEqual(report['safety']['keep'], 2)
+        self.assertEqual(report['safety']['to_delete'], ['dominis-20261001-120000-000001.db'])
+        self.assertEqual(report['safety']['kept'], [
+            'dominis-20261002-120000-000002.db',
+            'dominis-sauvegarde-2026-10-03.db',
+        ])
+        self.assertIn('deux copies reconnues', report['safety']['retention'])
+        self.assertIn('sauvegardes/ uniquement', report['safety']['retention'])
         self.assertEqual([item['name'] for item in report['safety']['ignored']], ['note.txt'])
 
         output = io.StringIO()
@@ -239,8 +246,107 @@ class WeeklyAutoSaveTests(unittest.TestCase):
             app.print_backup_report(report)
         text = output.getvalue()
         self.assertIn('À supprimer lors de la prochaine rotation réussie : aucune', text)
-        self.assertIn('aucune purge automatique', text)
+        self.assertIn('dominis-20261001-120000-000001.db', text)
+        self.assertNotIn('aucune purge automatique', text)
+        # L'aperçu ne supprime rien, ni dans auto-save/ ni dans sauvegardes/.
         self.assertTrue((weekly / '2026-09-30-save.db').is_file())
+        self.assertTrue((safety / 'dominis-20261001-120000-000001.db').is_file())
+
+    def write_safety_files(self, folder, *names):
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (folder / name).write_bytes(b'safety placeholder')
+        return folder
+
+    def test_safety_retention_dry_run_only_targets_sauvegardes(self):
+        safety = self.write_safety_files(
+            self.folder / 'sauvegardes',
+            'dominis-20261001-120000-000001.db',
+            'dominis-20261002-120000-000002.db',
+            'dominis-20261003-120000-000003.db',
+        )
+        (safety / 'note.txt').write_bytes(b'keep')
+        archive = safety / 'archives'
+        archive.mkdir()
+        weekly = self.write_weekly_files(
+            self.folder / 'auto-save',
+            '2026-09-23-save.db', '2026-09-30-save.db', '2026-10-07-save.db')
+
+        report = app.prune_safety_backup_files(safety, keep=2, dry_run=True)
+        self.assertEqual(report['to_delete'], ['dominis-20261001-120000-000001.db'])
+        self.assertEqual(report['deleted'], [])
+        self.assertTrue((safety / 'dominis-20261001-120000-000001.db').is_file())
+
+        report = app.prune_safety_backup_files(safety, keep=2)
+        self.assertEqual(report['deleted'], ['dominis-20261001-120000-000001.db'])
+        self.assertEqual([p.name for p in app.safety_backup_files(safety)], [
+            'dominis-20261002-120000-000002.db',
+            'dominis-20261003-120000-000003.db',
+        ])
+        self.assertEqual((safety / 'note.txt').read_bytes(), b'keep')
+        self.assertTrue(archive.is_dir())
+        # La rétention sauvegardes/ ne touche jamais auto-save/.
+        self.assertEqual([p.name for p in app.auto_save_files(weekly)], [
+            '2026-09-23-save.db', '2026-09-30-save.db', '2026-10-07-save.db'])
+
+    def test_make_safety_backup_returns_to_two_recognised_copies(self):
+        safety = self.write_safety_files(
+            self.folder / 'sauvegardes',
+            'dominis-20261001-120000-000001.db',
+            'dominis-20261002-120000-000002.db',
+        )
+        (safety / 'note.txt').write_bytes(b'keep')
+        weekly = self.write_weekly_files(
+            self.folder / 'auto-save', '2026-10-07-save.db')
+        primary_path = app.DB.resolve()
+
+        created = app.make_safety_backup()
+
+        self.assertTrue(created.is_file())
+        self.assertEqual(created.parent, safety)
+        self.assertEqual([p.name for p in app.safety_backup_files(safety)][-1], created.name)
+        self.assertEqual(len(app.safety_backup_files(safety)), 2)
+        self.assertFalse((safety / 'dominis-20261001-120000-000001.db').exists())
+        self.assertTrue((safety / 'dominis-20261002-120000-000002.db').is_file())
+        self.assertEqual((safety / 'note.txt').read_bytes(), b'keep')
+        self.assertTrue((weekly / '2026-10-07-save.db').is_file())
+        self.assertEqual(app.DB.resolve(), primary_path)
+        self.assertEqual(app.SAFETY_PRUNE_REPORT['deleted'], ['dominis-20261001-120000-000001.db'])
+
+    def test_locked_oldest_safety_copy_does_not_block_new_backup_or_other_deletions(self):
+        folder = self.write_safety_files(
+            self.folder / 'sauvegardes',
+            'dominis-20261001-120000-000001.db',
+            'dominis-20261002-120000-000002.db',
+            'dominis-20261003-120000-000003.db',
+        )
+        real_unlink = Path.unlink
+
+        def locked_oldest(path, *args, **kwargs):
+            if path.name == 'dominis-20261001-120000-000001.db':
+                raise PermissionError('fichier verrouillé')
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, 'unlink', locked_oldest):
+            created = app.make_safety_backup()
+
+        self.assertTrue(created.is_file())
+        self.assertEqual(created.parent, folder)
+        self.assertTrue((folder / 'dominis-20261001-120000-000001.db').is_file())
+        self.assertEqual([item['name'] for item in app.SAFETY_PRUNE_REPORT['delete_errors']],
+                         ['dominis-20261001-120000-000001.db'])
+        self.assertIn('dominis-20261002-120000-000002.db', app.SAFETY_PRUNE_REPORT['deleted'])
+
+    def test_missing_data_db_is_detected_from_safety_copies_without_opening_one(self):
+        safety = self.write_safety_files(
+            self.folder / 'sauvegardes', 'dominis-20261001-120000-000001.db')
+        self.db.unlink()
+
+        self.assertTrue(app.primary_db_has_recovery_copies())
+        app.init_db()
+        self.assertEqual(app.DB, self.db)
+        self.assertTrue(self.db.is_file())
+        self.assertNotEqual(app.DB.resolve(), (safety / 'dominis-20261001-120000-000001.db').resolve())
 
     def test_missing_and_non_directory_backup_folders_are_reported_safely(self):
         missing = self.folder / 'absent'

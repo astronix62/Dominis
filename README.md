@@ -72,10 +72,17 @@ Aperçu du nettoyage**, ou lancez `python Dominis.py --auto-save-report`
 (avec `--db` si la base n’est pas à l’emplacement par défaut).
 
 Le dossier `sauvegardes/` est distinct : il reçoit les copies de protection
-créées avant une restauration, à la fermeture si l’option est activée, ou
-avant une mise à jour. Ces copies ne sont pas purgées automatiquement, afin
-de ne pas supprimer une protection de restauration sans décision explicite ;
-l’aperçu ci-dessus en affiche néanmoins le nombre et la taille.
+datées créées avant une restauration, à la fermeture si l’option est activée,
+ou avant une mise à jour. Dans ce seul dossier, Dominis conserve les deux
+copies reconnues les plus récentes : dès qu’une troisième copie reconnue
+existe, la plus ancienne est définitivement supprimée après une nouvelle
+copie réussie ou au démarrage suivant. Les noms non reconnus, liens
+symboliques et sous-dossiers sont ignorés et jamais supprimés
+automatiquement. Ces copies ne sont jamais ouvertes par défaut à la place de
+`data.db` ; si `data.db` a disparu, Dominis le signale et crée une base vide
+en attendant une restauration explicite. L’aperçu ci-dessus affiche, pour
+`auto-save/` comme pour `sauvegardes/`, les copies à conserver, à supprimer
+et les éléments ignorés.
 
 ## Identité visuelle et compatibilité
 

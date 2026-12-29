@@ -121,18 +121,47 @@ console.log(JSON.stringify(out));
             'expired': 'expired', 'twoMonths': '2m', 'threeMonths': '3m', 'later': None})
         self.assertEqual(out['leaseDuration'], '3 ans 3 mois 5 jours')
 
-    def test_occupancy_ignores_expired_and_future_leases_despite_declared_status(self):
+    def test_occupancy_uses_declared_status_for_single_lot_without_covering_lease(self):
+        # Un appartement déclaré « Loué » reste compté occupé même si son bail
+        # papier est expiré : l'alerte de bail signale séparément la
+        # régularisation. Pour un immeuble de plusieurs lots, en revanche, le
+        # seul statut ne prouve pas que tous les lots sont occupés.
         records = [
             {'id': 'p1', 'sci': 'occ', 'kind': 'properties', 'name': 'Expiré', 'status': 'Loué', 'locaux': 1},
-            {'id': 'p2', 'sci': 'occ', 'kind': 'properties', 'name': 'À venir', 'status': 'Loué', 'locaux': 2},
+            {'id': 'p2', 'sci': 'occ', 'kind': 'properties', 'name': 'Immeuble à venir', 'status': 'Loué', 'locaux': 2},
             lease_record('l1', 'occ', 'p1', '2023-01-01', '2026-01-01'),
             lease_record('l2', 'occ', 'p2', '2027-01-01', '2030-01-01', status='À venir'),
         ]
         out = self.metrics([sci('occ', 'SCI Occupation')], records)['total']
-        self.assertEqual(out['occupied'], 0)
-        self.assertEqual(out['occupiedLots'], 0)
+        self.assertEqual(out['occupied'], 1)
+        self.assertEqual(out['occupiedLots'], 1)
         self.assertEqual(out['totalLots'], 3)
+        self.assertEqual(out['occupancyRate'], 33.33)
+        self.assertEqual(out['occupancyDeclaredFallbackProperties'], 1)
+
+    def test_occupancy_all_declared_single_lots_reach_100_percent(self):
+        records = []
+        for i in range(10):
+            records.append({'id': f'p{i}', 'sci': 'occ', 'kind': 'properties',
+                            'name': f'Bien {i}', 'status': 'Loué', 'locaux': 1})
+        # Neuf baux couvrent la date ; le dixième bien reste déclaré loué.
+        for i in range(9):
+            records.append(lease_record(f'l{i}', 'occ', f'p{i}', '2026-01-01', '2027-01-01'))
+        records.append(lease_record('l9', 'occ', 'p9', '2023-01-01', '2026-01-01'))
+        out = self.metrics([sci('occ', 'SCI Occupation')], records)['total']
+        self.assertEqual(out['occupiedLots'], 10)
+        self.assertEqual(out['totalLots'], 10)
+        self.assertEqual(out['occupancyRate'], 100)
+
+    def test_occupancy_reports_covering_leases_not_attached_to_a_property(self):
+        records = [
+            {'id': 'p1', 'sci': 'occ', 'kind': 'properties', 'name': 'Vacant', 'status': 'Vacant', 'locaux': 1},
+            lease_record('l1', 'occ', 'bien-absent', '2026-01-01', '2027-01-01'),
+        ]
+        out = self.metrics([sci('occ', 'SCI Occupation')], records)['total']
+        self.assertEqual(out['occupiedLots'], 0)
         self.assertEqual(out['occupancyRate'], 0)
+        self.assertEqual(out['occupancyUnlinkedCoveringLeases'], 1)
 
     def test_occupancy_counts_covering_leases_by_lot_and_caps_overbooking(self):
         records = [

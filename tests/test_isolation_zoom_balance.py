@@ -275,5 +275,54 @@ class Declaration2072STests(unittest.TestCase):
         self.assertIn("'Bloquant'", HTML)
 
 
+class Lot2NavigationAndWideScreenTests(unittest.TestCase):
+    def test_loyers_is_the_only_rent_tab_and_lands_on_leases(self):
+        tabs = between('const tabs=[', '];')
+        self.assertIn("['properties','Biens'],['loyers','Loyers'],['entries','Trésorerie']", tabs)
+        self.assertNotIn("['leases','Baux & locataires']", tabs)
+        self.assertNotIn("['partners','Associés']", tabs)
+        self.assertIn("const tabAliases={leases:'loyers',calls:'loyers',loyers:'loyers',partners:'identity'};", HTML)
+        self.assertIn('function normalizeTab(t)', HTML)
+        self.assertIn("tab==='loyers'?rentsPage(s)", HTML)
+        self.assertIn('function rentsPage(s)', HTML)
+        self.assertIn('<h2>Baux & locataires</h2>', HTML)
+        self.assertIn('function rentsListing(id)', HTML)
+        self.assertIn("${listing('leases',id)}<h3 class=\"rent-subhead\">Historique des loyers</h3>${listing('calls',id)}", HTML)
+        self.assertNotIn('data-tab="calls"', HTML)
+        self.assertNotIn("tab:'calls'", HTML)
+        self.assertNotIn("tab:'leases'", HTML)
+
+    def test_rents_page_keeps_payment_and_receipt_actions_on_the_lease(self):
+        self.assertIn("rows('calls',r.sci).filter(c=>c.lease_id===r.id)", HTML)
+        self.assertIn('reste à encaisser', HTML)
+        self.assertIn('data-pay="${unpaidLease.id}"', HTML)
+        self.assertIn('data-receipt="${paidLease.id}"', HTML)
+        self.assertIn("k==='loyers'?rentsListing(currentSCI()?.id)", HTML)
+        self.assertIn("visibleCount('leases',sciId)+visibleCount('calls',sciId)", HTML)
+
+    def test_partners_are_a_widget_inside_societe_not_a_tab(self):
+        self.assertIn('function partnersWidget(s)', HTML)
+        self.assertIn('${partnersWidget(s)}', HTML)
+        self.assertIn('<h2>Associés</h2>', HTML)
+        self.assertIn("rows('partners',s.id)", HTML)
+        self.assertIn('class="settings-grid identity-grid"', HTML)
+        self.assertIn("tabAliases={leases:'loyers',calls:'loyers',loyers:'loyers',partners:'identity'}", HTML)
+
+    def test_very_wide_screens_expand_content_tables_and_document_preview(self):
+        self.assertIn('@media(min-width:1800px)', HTML)
+        self.assertIn('main{max-width:2140px', HTML)
+        self.assertIn('@media(min-width:2400px)', HTML)
+        self.assertIn('max-width:min(2860px,calc(100vw - 360px))', HTML)
+        self.assertIn('.sci-grid,.property-grid{grid-template-columns:repeat(4,1fr)}', HTML)
+        self.assertIn('.modal.doc-preview-modal{width:min(1560px,97vw)}', HTML)
+        self.assertIn('@media(min-width:3400px)', HTML)
+
+    def test_pdf_loading_placeholder_avoids_a_blank_first_view(self):
+        self.assertIn('class="doc-preview-loading"', HTML)
+        self.assertIn("onload=\"this.classList.add('ready')", HTML)
+        self.assertIn('.doc-preview-frame.ready{background:#fff}', HTML)
+        self.assertIn('allow_range=True', APP.read_text(encoding='utf-8'))
+
+
 if __name__ == '__main__':
     unittest.main()
