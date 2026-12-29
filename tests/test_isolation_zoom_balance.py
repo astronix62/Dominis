@@ -317,10 +317,13 @@ class Lot2NavigationAndWideScreenTests(unittest.TestCase):
         self.assertIn('.modal.doc-preview-modal{width:min(1560px,97vw)}', HTML)
         self.assertIn('@media(min-width:3400px)', HTML)
 
-    def test_pdf_loading_placeholder_avoids_a_blank_first_view(self):
-        self.assertIn('class="doc-preview-loading"', HTML)
-        self.assertIn("onload=\"this.classList.add('ready')", HTML)
-        self.assertIn('.doc-preview-frame.ready{background:#fff}', HTML)
+    def test_pdf_preview_loading_and_range_support(self):
+        # v0.1.8 remplace l'iframe native par PDF.js : l'aperçu affiche d'abord
+        # un chargement explicite, puis les pages du moteur intégré. Le support
+        # Range du serveur reste actif pour le repli « lecteur système ».
+        self.assertIn('Chargement de l’aperçu…', HTML)
+        self.assertIn('function openPreviewPdf(', HTML)
+        self.assertIn('PDFJS_ARCHIVE', APP.read_text(encoding='utf-8'))
         self.assertIn('allow_range=True', APP.read_text(encoding='utf-8'))
 
 
