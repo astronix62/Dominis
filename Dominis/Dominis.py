@@ -11502,7 +11502,7 @@ body[class*="window-docked-"] #main{container-type:inline-size}
 .doc-preview-sheet{overflow:visible;min-height:0;overflow-wrap:anywhere;border-radius:0}
 .doc-preview-sheet .table-wrap{overflow:visible;max-height:none}
 .doc-preview-img,.doc-preview-doc canvas{display:block;width:100%;height:100%;border-radius:1px}
-.doc-preview-doc canvas,.doc-preview-doc.pdf-page{background:#fff}
+.doc-preview-doc canvas{background:#fff}.doc-preview-doc.pdf-page{position:absolute;background:#fff}
 .preview-text{position:absolute;top:0;left:0;overflow:hidden;text-align:left;transform-origin:0 0;line-height:1;letter-spacing:normal;word-spacing:normal;-webkit-text-size-adjust:none;--total-scale-factor:1;--min-font-size:1}
 .preview-text span,.preview-text br{position:absolute;color:transparent;cursor:text;white-space:pre;-webkit-user-select:text;user-select:text;transform-origin:0 0;font-size:calc(var(--font-height,0px) * var(--min-font-size));transform:rotate(var(--rotate,0deg)) scaleX(var(--scale-x,1)) scale(calc(1 / var(--min-font-size)))}
 .preview-text ::selection{color:transparent;background:rgba(78,145,239,.36)}
@@ -11566,7 +11566,7 @@ const today=()=>new Date().getFullYear()+'-'+String(new Date().getMonth()+1).pad
 const palette=['#c7ad77','#879ad8','#70b7a6','#ce9683','#a08dcc','#7bb5c8'];
 const kindNames={properties:'Biens immobiliers',leases:'Baux & locataires',calls:'Appels de loyers',entries:'Trésorerie',partners:'Associés',loans:'Emprunts',tasks:'Échéances',documents:'Documents'};
 const navs={treasury:['Trésorerie','wallet'],agenda:['Échéancier','calendar'],documents:['Documents','folder']};
-const tabs=[['overview','Vue d’ensemble'],['properties','Biens'],['loyers','Loyers'],['entries','Trésorerie'],['loans','Emprunts'],['tasks','Échéances'],['documents','Documents'],['balance','Déclaration'],['identity','Société']];
+const tabs=[['overview','Vue d’ensemble'],['properties','Biens'],['loyers','Locataires'],['entries','Trésorerie'],['loans','Emprunts'],['tasks','Échéances'],['documents','Documents'],['balance','Déclaration'],['identity','Société']];
 // Anciens onglets « Baux », « Loyers » et « Associés » : ils restent acceptés
 // dans les liens internes et les préférences enregistrées, mais ils ouvrent
 // les nouvelles vues intégrées (Loyers regroupe baux/appels/encaissements,
